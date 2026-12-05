@@ -190,6 +190,15 @@ def test_advertise_single_line_description_inline(tmp_path: Path) -> None:
     assert str(rule.source_path) in out
 
 
+def test_inline_all_inlines_lazy_rule_without_source_path(tmp_path: Path) -> None:
+    rule = make_rule(tmp_path, "r", always=False, description="one-liner")
+    out = render_agents_md([rule], "opencode", inline_all=True)
+    assert "### Title" in out
+    assert "content" in out
+    assert str(rule.source_path) not in out
+    assert "When you work on the relevant areas" not in out
+
+
 def test_advertise_multiline_description_fenced(tmp_path: Path) -> None:
     rule = make_rule(tmp_path, "r", always=False, description="line1\nline2")
     out = render_agents_md([rule], "opencode")

@@ -53,7 +53,6 @@ import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
 
 import yaml
 
@@ -484,8 +483,17 @@ def render_always_block(rule: Rule) -> str:
     return "\n".join(lines)
 
 
-def render_agents_md(rules: Sequence[Rule], harness_name: str) -> str:
-    """Render the full rule document for one harness."""
+def render_agents_md(
+    rules: Sequence[Rule],
+    harness_name: str,
+    *,
+    inline_all: bool = False,
+) -> str:
+    """Render the full rule document for one harness.
+
+    ``inline_all`` is used by portable exports: it inlines lazy rules instead
+    of emitting advertising blocks with absolute source paths.
+    """
     applicable = [r for r in rules if applies_to(r, harness_name)]
     lines: list[str] = ["# Rules", ""]
     if not applicable:
@@ -497,7 +505,7 @@ def render_agents_md(rules: Sequence[Rule], harness_name: str) -> str:
             lines.append("")
             lines.append("---")
             lines.append("")
-        if rule.always_apply:
+        if inline_all or rule.always_apply:
             lines.append(render_always_block(rule))
         else:
             lines.append(render_advertising_block(rule))
@@ -510,30 +518,6 @@ def render_agents_md(rules: Sequence[Rule], harness_name: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _section(cfg: dict[str, object], name: str) -> dict[str, object]:
-    raw: object = cfg.get(name, {})
-    if not isinstance(raw, dict):
-        raise ValueError(f"[{name}] section must be a table")
-    return cast("dict[str, object]", raw)
-
-
-def _pick_path(
-    configured: object,
-    default: Path,
-    *,
-    env_value: str | None,
-    cli_value: Path | None,
-    config_base: Path,
-    cli_base: Path,
-) -> Path:
-    """Resolve a path setting; env/CLI overrides are relative to the cwd."""
-    if cli_value is not None:
-        return config_mod.resolve_path(cli_value, cli_base)
-    if env_value:
-        return config_mod.resolve_path(env_value, cli_base)
-    return config_mod.resolve_path(default if configured is None else str(configured), config_base)
-
-
 def resolve_output_dir(
     config_dir: Path,
     *,
@@ -542,14 +526,15 @@ def resolve_output_dir(
 ) -> Path:
     """Resolve ``[build] output_dir`` without validating harness settings."""
     settings = config_mod.read_settings(config_dir)
-    build_cfg = _section(settings, "build")
-    return _pick_path(
+    build_cfg = config_mod.read_section(settings, "build")
+    return config_mod.pick_path(
         build_cfg.get("output_dir"),
         config_dir / "build",
         env_value=os.environ.get("DOTAGENTS_OUTPUT_DIR"),
         cli_value=cli_output_dir,
         config_base=config_dir,
         cli_base=cwd,
+        setting="build output directory ([build] output_dir or DOTAGENTS_OUTPUT_DIR)",
     )
 
 
@@ -588,7 +573,7 @@ def load_config(
     """
     settings = config_mod.read_settings(config_dir)
 
-    behavior_cfg = _section(settings, "behavior")
+    behavior_cfg = config_mod.read_section(settings, "behavior")
 
     output_dir = resolve_output_dir(config_dir, cwd=cwd, cli_output_dir=cli_output_dir)
 

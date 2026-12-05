@@ -282,3 +282,119 @@ def test_harness_remove_custom(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 def test_harness_enable_unknown_fails(tmp_path: Path) -> None:
     assert main(["--config-dir", str(tmp_path / "cfg"), "harness", "enable", "nope"]) == 2
+
+
+def test_export_requires_dest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DOTAGENTS_EXPORT_DIR", str(tmp_path / "from-env"))
+    monkeypatch.chdir(tmp_path)
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text(
+        '[export]\ndest = "from-config"\n',
+        encoding="utf-8",
+    )
+    source = make_source(tmp_path / "source")
+    assert main(["--config-dir", str(config_dir), "source", "add", str(source)]) == 0
+    assert main(["--config-dir", str(config_dir), "harness", "enable", "opencode"]) == 0
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["--config-dir", str(config_dir), "export"])
+    assert excinfo.value.code == 2
+
+
+def test_export_cli_creates_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    config_dir = tmp_path / "cfg"
+    source = make_source(tmp_path / "source")
+    dest = tmp_path / "snapshot"
+
+    assert main(["--config-dir", str(config_dir), "source", "add", str(source)]) == 0
+    assert (
+        main(
+            [
+                "--config-dir",
+                str(config_dir),
+                "export",
+                str(dest),
+                "--harness",
+                "opencode",
+            ]
+        )
+        == 0
+    )
+    assert (dest / "opencode" / "AGENTS.md").is_file()
+    assert (dest / "import.sh").is_file()
+    assert (dest / ".dotagents-export.json").is_file()
+    assert (
+        main(
+            [
+                "--config-dir",
+                str(config_dir),
+                "export",
+                str(dest),
+                "--harness",
+                "opencode",
+                "--check",
+            ]
+        )
+        == 0
+    )
+
+
+def test_export_cli_all_includes_disabled_harnesses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    config_dir = tmp_path / "cfg"
+    source = make_source(tmp_path / "source")
+    dest = tmp_path / "snapshot"
+
+    assert main(["--config-dir", str(config_dir), "source", "add", str(source)]) == 0
+    assert main(["--config-dir", str(config_dir), "export", str(dest), "--all"]) == 0
+    for name in ("cursor", "opencode", "codex"):
+        assert (dest / name).is_dir()
+
+
+def test_export_cli_rejects_unknown_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    config_dir = tmp_path / "cfg"
+    source = make_source(tmp_path / "source")
+
+    assert main(["--config-dir", str(config_dir), "source", "add", str(source)]) == 0
+    assert (
+        main(
+            [
+                "--config-dir",
+                str(config_dir),
+                "export",
+                str(tmp_path / "out"),
+                "--harness",
+                "nope",
+            ]
+        )
+        == 2
+    )
+
+
+def test_export_cli_rejects_destination_inside_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    config_dir = tmp_path / "cfg"
+    source = make_source(tmp_path / "source")
+
+    assert main(["--config-dir", str(config_dir), "source", "add", str(source)]) == 0
+    assert (
+        main(
+            [
+                "--config-dir",
+                str(config_dir),
+                "export",
+                str(source / "skills" / "snapshot"),
+            ]
+        )
+        == 2
+    )

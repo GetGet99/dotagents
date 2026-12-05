@@ -10,6 +10,7 @@ from typing import cast
 
 from dotagents import compile as compile_mod
 from dotagents import config as config_mod
+from dotagents import export as export_mod
 from dotagents import harness as harness_mod
 
 logger = logging.getLogger("dotagents")
@@ -70,7 +71,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="use this source for this run instead of the registered sources (repeatable)",
     )
-    build.add_argument("--output-dir", type=Path, default=None)
+    build.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="generated-rule cache (default: config/dotagents/build); "
+        "use 'dotagents export DIR' for portable output",
+    )
     build.add_argument("--no-skills", action="store_true", help="skip skills symlink management")
     build.add_argument(
         "--check",
@@ -83,6 +90,55 @@ def build_parser() -> argparse.ArgumentParser:
         help="log actions without touching the filesystem",
     )
     build.add_argument("-v", "--verbose", action="store_true")
+
+    export = subparsers.add_parser(
+        "export",
+        help="export a portable regular-file snapshot for another machine",
+    )
+    export.add_argument(
+        "dest",
+        type=Path,
+        metavar="DIR",
+        help="destination directory",
+    )
+    selection = export.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--harness",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="export this harness (repeatable); includes disabled harnesses",
+    )
+    selection.add_argument(
+        "--all",
+        action="store_true",
+        help="export every configured harness, including disabled ones",
+    )
+    export.add_argument(
+        "--source",
+        type=Path,
+        action="append",
+        default=None,
+        help="use this source for this run instead of the registered sources (repeatable)",
+    )
+    export.add_argument("--no-skills", action="store_true", help="export rules only")
+    mode = export.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--check",
+        action="store_true",
+        help="exit 1 if the destination is missing or out of date (no writes)",
+    )
+    mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="log actions without touching the filesystem",
+    )
+    export.add_argument(
+        "--force",
+        action="store_true",
+        help="allow a non-empty destination without an export manifest",
+    )
+    export.add_argument("-v", "--verbose", action="store_true")
     return parser
 
 
@@ -252,21 +308,54 @@ def _prune_harness(name: str, config_dir: Path) -> None:
     compile_mod.prune_harness_artifacts(harness, existing, output_dir)
 
 
+def _resolve_sources(args: argparse.Namespace, config_dir: Path, cwd: Path) -> list[Path]:
+    if args.source:
+        return [config_mod.resolve_path(path, cwd) for path in args.source]
+    sources = config_mod.read_sources(config_dir)
+    if sources:
+        return sources
+    if (cwd / "rules").is_dir() or (cwd / "skills").is_dir():
+        logger.info("no sources registered; using current directory: %s", cwd)
+        return [cwd]
+    raise config_mod.ConfigError("no sources registered; run 'dotagents source add <path>'")
+
+
+def _select_harnesses(
+    specs: dict[str, harness_mod.HarnessSpec],
+    names: Sequence[str] | None,
+    *,
+    include_all: bool,
+) -> list[str]:
+    if names:
+        unknown = sorted(set(names) - set(specs))
+        if unknown:
+            raise config_mod.ConfigError(f"unknown harness(es): {', '.join(unknown)}")
+        return sorted(set(names))
+    if include_all:
+        return sorted(specs)
+    enabled = sorted(name for name, spec in specs.items() if spec.enabled)
+    if not enabled:
+        raise config_mod.ConfigError("no enabled harnesses; use --harness NAME or --all")
+    return enabled
+
+
+def _validate_export_dest(dest: Path, sources: Sequence[Path]) -> None:
+    dest_resolved = dest.resolve(strict=False)
+    for source in sources:
+        for managed in (source / "rules", source / "skills"):
+            managed_resolved = managed.resolve(strict=False)
+            try:
+                dest_resolved.relative_to(managed_resolved)
+            except ValueError:
+                continue
+            raise config_mod.ConfigError(
+                f"destination must not be inside a source rules/ or skills/ directory: {dest}"
+            )
+
+
 def _cmd_build(args: argparse.Namespace, config_dir: Path) -> int:
     cwd = Path.cwd()
-    if args.source:
-        sources = [config_mod.resolve_path(path, cwd) for path in args.source]
-    else:
-        sources = config_mod.read_sources(config_dir)
-        if not sources:
-            if (cwd / "rules").is_dir() or (cwd / "skills").is_dir():
-                logger.info("no sources registered; using current directory: %s", cwd)
-                sources = [cwd]
-            else:
-                raise config_mod.ConfigError(
-                    "no sources registered; run 'dotagents source add <path>'"
-                )
-
+    sources = _resolve_sources(args, config_dir, cwd)
     config = compile_mod.load_config(
         sources,
         config_dir=config_dir,
@@ -275,6 +364,38 @@ def _cmd_build(args: argparse.Namespace, config_dir: Path) -> int:
         cli_no_skills=args.no_skills,
     )
     return compile_mod.run(config, check=args.check, dry_run=args.dry_run)
+
+
+def _cmd_export(args: argparse.Namespace, config_dir: Path) -> int:
+    cwd = Path.cwd()
+    source_paths = _resolve_sources(args, config_dir, cwd)
+    specs = harness_mod.read_harnesses(config_dir)
+    names = _select_harnesses(specs, args.harness, include_all=args.all)
+
+    dest = export_mod.resolve_export_dir(args.dest, cwd=cwd)
+    _validate_export_dest(dest, source_paths)
+
+    harnesses = tuple(
+        export_mod.ExportHarness(
+            name=name,
+            rule_style=specs[name].rule_style,
+            rule_file_name=specs[name].rule_file_name,
+            target_dir=specs[name].target_dir,
+        )
+        for name in names
+    )
+    plan = export_mod.build_export_plan(
+        [compile_mod.Source(path) for path in source_paths],
+        harnesses,
+        include_skills=not args.no_skills,
+    )
+    return export_mod.run_export(
+        plan,
+        dest,
+        check=args.check,
+        dry_run=args.dry_run,
+        force=args.force,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -308,6 +429,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise config_mod.ConfigError(f"unknown harness command: {args.harness_command}")
         if args.command == "build":
             return _cmd_build(args, config_dir)
+        if args.command == "export":
+            return _cmd_export(args, config_dir)
         raise config_mod.ConfigError(f"unknown command: {args.command}")
     except ValueError as exc:
         logger.error("error: %s", exc)

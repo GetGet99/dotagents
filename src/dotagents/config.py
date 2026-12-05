@@ -47,6 +47,41 @@ def resolve_path(value: str | Path, base: Path) -> Path:
     return path if path.is_absolute() else base / path
 
 
+def read_section(settings: dict[str, object], name: str) -> dict[str, object]:
+    """Return one top-level TOML table, validating its type."""
+    raw: object = settings.get(name, {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"[{name}] section must be a table")
+    return cast("dict[str, object]", raw)
+
+
+def pick_path(
+    configured: object,
+    default: Path | None,
+    *,
+    env_value: str | None,
+    cli_value: Path | None,
+    config_base: Path,
+    cli_base: Path,
+    setting: str,
+) -> Path:
+    """Resolve a path setting with CLI > env > config > default precedence.
+
+    CLI and environment values are relative to ``cli_base`` (normally the
+    cwd); configured and default values are relative to ``config_base``
+    (normally the config directory).
+    """
+    if cli_value is not None:
+        return resolve_path(cli_value, cli_base)
+    if env_value:
+        return resolve_path(env_value, cli_base)
+    if configured is not None:
+        return resolve_path(str(configured), config_base)
+    if default is not None:
+        return resolve_path(default, config_base)
+    raise ConfigError(f"{setting} is required")
+
+
 def _canonical(path: Path) -> Path:
     return path.expanduser().resolve(strict=False)
 

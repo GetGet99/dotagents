@@ -47,6 +47,7 @@ dotagents source list
 dotagents harness enable opencode             # built-ins start disabled
 dotagents build                               # generate files + symlinks
 dotagents build --check                       # CI: fail if outputs differ
+dotagents export ~/dotagents-export           # portable snapshot for another machine
 dotagents source remove ~/Codes/agent-content-2
 ```
 
@@ -106,6 +107,56 @@ custom ones. Omit `platforms` for content that applies everywhere.
 
 Disabled harnesses are skipped, and their managed symlinks and generated files
 are pruned on the next `build` (regular files are never touched).
+
+## Export for another machine
+
+`build` installs symlinks for the current machine, so its output is not
+portable. Use `export` to create a self-contained tree of regular files:
+
+```sh
+dotagents export ~/dotagents-export
+dotagents export ./snapshot --harness opencode --harness cursor
+dotagents export ./snapshot --all
+dotagents export ./snapshot --check
+```
+
+The destination is the first positional argument after `export`; it has no
+config-file or environment fallback. With no `--harness` and no `--all`,
+`export` includes enabled harnesses only, matching `build`. Naming a disabled
+harness with `--harness` includes it.
+
+Each top-level directory is named after a harness and mirrors that harness's
+target layout:
+
+```text
+dotagents-export/
+├── import.sh
+├── README.md
+├── cursor/
+│   └── rules/*.mdc
+└── opencode/
+    ├── AGENTS.md
+    └── skills/<name>/...
+```
+
+Exported files are regular files, never symlinks. Lazy rules are inlined into
+single-style rule documents so they do not point back to source paths. Use
+`--no-skills` to export rules only.
+
+The generated `import.sh` installs the snapshot into the local harness
+directories, replacing their `rules/` and `skills/`:
+
+```sh
+cd ~/dotagents-export
+./import.sh          # asks for confirmation
+./import.sh --yes    # non-interactive
+```
+
+`export` writes `.dotagents-export.json` at the destination root. Re-exporting
+prunes only paths recorded in that manifest; unmanaged files are left alone. A
+non-empty destination without a manifest is refused unless `--force` is used.
+`--check` returns 1 when the destination is missing or out of date without
+writing anything.
 
 ### Source registry
 
