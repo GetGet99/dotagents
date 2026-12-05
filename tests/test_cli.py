@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from dotagents import config, harness
-from dotagents.cli import main
+from dotagents.cli import build_parser, main
 
 
 def make_source(root: Path) -> Path:
@@ -120,6 +120,47 @@ def test_build_include_tags_filters(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     text = out.read_text(encoding="utf-8")
     assert "## plain" in text
     assert "needs" not in text
+
+
+def test_flags_accept_comma_separated_values() -> None:
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "export",
+            "out",
+            "--harness",
+            "opencode,cursor",
+            "--include-tags",
+            "mr-diff, cli",
+            "--exclude-tags",
+            "a,b",
+        ]
+    )
+    assert args.harness == ["opencode", "cursor"]
+    assert args.include_tags == ["mr-diff", "cli"]
+    assert args.exclude_tags == ["a", "b"]
+
+    args = parser.parse_args(["build", "--include-tags", "x,y", "--exclude-tags", "z"])
+    assert args.include_tags == ["x", "y"]
+    assert args.exclude_tags == ["z"]
+
+
+def test_flags_mix_repeated_and_comma_separated_values() -> None:
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "export",
+            "out",
+            "--harness",
+            "a",
+            "--harness",
+            "b,c",
+            "--include-tags",
+            "d,e",
+        ]
+    )
+    assert args.harness == ["a", "b", "c"]
+    assert args.include_tags == ["d", "e"]
 
 
 def test_build_source_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

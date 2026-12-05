@@ -40,7 +40,7 @@ dotagents export DIR [--harness NAME]... [--all]
 | Option | Meaning |
 |---|---|
 | `DIR` | Destination directory, as the first positional argument after `export`. Required; there is no config-file, environment, or built-in default. Relative paths resolve from the cwd. |
-| `--harness NAME` | Export this harness. Repeatable. Explicitly naming a disabled harness includes it. Cannot be combined with `--all`. |
+| `--harness NAME` | Export this harness. Repeatable; also accepts comma-separated names (e.g. `--harness opencode,cursor`). Explicitly naming a disabled harness includes it. Cannot be combined with `--all`. |
 | `--all` | Export every configured harness, including disabled ones. |
 | *(default)* | With no `--harness` and no `--all`, export enabled harnesses only, matching `build`. |
 | `--source DIR` | Use this source for this run instead of the registered sources. Repeatable. Same semantics as `build --source`. |
@@ -284,7 +284,8 @@ Add an "Export for another machine" section covering:
 - `dotagents export ~/dotagents-export`
 - the per-harness layout and copy commands,
 - why lazy rules are inlined,
-- `--harness`, `--all`, `--no-skills`,
+- `--harness`, `--all`, `--no-skills` (all `--harness` flags accept
+  comma-separated names),
 - manifest-based pruning and `--force`,
 - `--check` for CI,
 - the difference between `build --output-dir` and `export DIR`.
@@ -312,7 +313,8 @@ Export:
   output without writing.
 - `--dry-run` reports changes without writing.
 - `--no-skills`, `--source`, and cwd fallback behavior match `build`.
-- Harness selection: default = enabled; `--harness` includes disabled names;
+- Harness selection: default = enabled; `--harness` includes disabled names
+  (repeatable and comma-separated);
   `--all` includes all; unknown names fail.
 - Manifest path traversal and file/directory type conflicts are rejected.
 - `import.sh` is generated, executable, maps built-in destinations, and

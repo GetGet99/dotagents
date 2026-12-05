@@ -58,7 +58,8 @@ ones. With no registered sources, `build` falls back to the current directory
 when it contains `rules/` or `skills/`.
 
 Both `build` and `export` accept repeatable `--include-tags` and
-`--exclude-tags` flags to conditionally select content by tag (see
+`--exclude-tags` flags (each also accepts comma-separated values) to
+conditionally select content by tag (see
 [Tag filtering](#tag-filtering)).
 
 ## Harnesses
@@ -127,11 +128,11 @@ alwaysApply: true
 
 Then select content in `build` or `export`:
 
-* `--include-tags TAG` (repeatable) is a strict whitelist: when non-empty, only
-  content carrying at least one of the named tags is included, and untagged
-  content is dropped.
-* `--exclude-tags TAG` (repeatable) is a blacklist: content carrying any named
-  tag is excluded (untagged content is never affected).
+* `--include-tags TAG` (repeatable, comma-separated) is a strict whitelist:
+  when non-empty, only content carrying at least one of the named tags is
+  included, and untagged content is dropped.
+* `--exclude-tags TAG` (repeatable, comma-separated) is a blacklist: content
+  carrying any named tag is excluded (untagged content is never affected).
 
 Tags select content globally before per-harness `platforms` filtering, so the
 two compose: a rule must match the tag selection and the harness's `platforms`
@@ -148,7 +149,7 @@ portable. Use `export` to create a self-contained tree of regular files:
 
 ```sh
 dotagents export ~/dotagents-export
-dotagents export ./snapshot --harness opencode --harness cursor
+dotagents export ./snapshot --harness opencode,cursor
 dotagents export ./snapshot --all
 dotagents export ./snapshot --check
 ```

@@ -16,6 +16,20 @@ from dotagents import harness as harness_mod
 logger = logging.getLogger("dotagents")
 
 
+class SplitAppendAction(argparse.Action):
+    """Append values, also splitting each occurrence on commas."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        items = getattr(namespace, self.dest, None)
+        if items is None:
+            items = []
+        for part in values.split(","):
+            part = part.strip()
+            if part:
+                items.append(part)
+        setattr(namespace, self.dest, items)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dotagents",
@@ -81,17 +95,17 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--no-skills", action="store_true", help="skip skills symlink management")
     build.add_argument(
         "--include-tags",
-        action="append",
+        action=SplitAppendAction,
         default=None,
         metavar="TAG",
-        help="only include content tagged with this tag (repeatable); untagged content is excluded",
+        help="only include content tagged with this tag (repeatable, comma-separated); untagged content is excluded",
     )
     build.add_argument(
         "--exclude-tags",
-        action="append",
+        action=SplitAppendAction,
         default=None,
         metavar="TAG",
-        help="exclude content tagged with this tag (repeatable)",
+        help="exclude content tagged with this tag (repeatable, comma-separated)",
     )
     build.add_argument(
         "--check",
@@ -118,10 +132,10 @@ def build_parser() -> argparse.ArgumentParser:
     selection = export.add_mutually_exclusive_group()
     selection.add_argument(
         "--harness",
-        action="append",
+        action=SplitAppendAction,
         default=None,
         metavar="NAME",
-        help="export this harness (repeatable); includes disabled harnesses",
+        help="export this harness (repeatable, comma-separated); includes disabled harnesses",
     )
     selection.add_argument(
         "--all",
@@ -138,17 +152,17 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--no-skills", action="store_true", help="export rules only")
     export.add_argument(
         "--include-tags",
-        action="append",
+        action=SplitAppendAction,
         default=None,
         metavar="TAG",
-        help="only include content tagged with this tag (repeatable); untagged content is excluded",
+        help="only include content tagged with this tag (repeatable, comma-separated); untagged content is excluded",
     )
     export.add_argument(
         "--exclude-tags",
-        action="append",
+        action=SplitAppendAction,
         default=None,
         metavar="TAG",
-        help="exclude content tagged with this tag (repeatable)",
+        help="exclude content tagged with this tag (repeatable, comma-separated)",
     )
     mode = export.add_mutually_exclusive_group()
     mode.add_argument(
