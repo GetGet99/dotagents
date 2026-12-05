@@ -30,6 +30,7 @@ def write_skill(
     name: str,
     *,
     platforms: str | None = None,
+    tags: str | None = None,
 ) -> Path:
     skills = root / "skills"
     skill = skills / name
@@ -37,6 +38,8 @@ def write_skill(
     frontmatter = f"name: {name}\ndescription: {name} skill"
     if platforms is not None:
         frontmatter += f"\nplatforms: [{platforms}]"
+    if tags is not None:
+        frontmatter += f"\ntags: [{tags}]"
     (skill / "SKILL.md").write_text(
         f"---\n{frontmatter}\n---\n\n# {name}\n",
         encoding="utf-8",
@@ -64,11 +67,13 @@ def plan_for(
     harnesses: list[export_mod.ExportHarness],
     *,
     include_skills: bool = True,
+    tag_selector: compile_mod.TagSelector | None = None,
 ) -> export_mod.ExportPlan:
     return export_mod.build_export_plan(
         [compile_mod.Source(source)],
         harnesses,
         include_skills=include_skills,
+        tag_selector=tag_selector or compile_mod.TagSelector(),
     )
 
 
@@ -154,6 +159,50 @@ def test_platform_filtered_skills_are_skipped(tmp_path: Path) -> None:
     skills = dest / "opencode" / "skills"
     assert (skills / "everywhere" / "SKILL.md").is_file()
     assert not (skills / "cursor-only").exists()
+
+
+def test_export_tag_selector_filters_rules_and_skills(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    write_rule(source, "needs-cli", "tags: [mr-diff]\nalwaysApply: true")
+    write_rule(source, "plain", "alwaysApply: true")
+    write_skill(source, "needs-cli-skill", tags="mr-diff")
+    write_skill(source, "plain-skill")
+
+    plan = plan_for(
+        source,
+        [harness()],
+        tag_selector=compile_mod.TagSelector(exclude=("mr-diff",)),
+    )
+    dest = tmp_path / "out"
+    assert export_mod.run_export(plan, dest) == 0
+
+    agents = dest / "opencode" / "AGENTS.md"
+    text = agents.read_text(encoding="utf-8")
+    assert "## plain" in text
+    assert "needs-cli" not in text
+
+    skills = dest / "opencode" / "skills"
+    assert (skills / "plain-skill" / "SKILL.md").is_file()
+    assert not (skills / "needs-cli-skill").exists()
+
+
+def test_export_tag_selector_strict_whitelist_filters_mdc(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    write_rule(source, "needs-cli", "tags: [mr-diff]\nalwaysApply: true")
+    write_rule(source, "plain", "alwaysApply: true")
+
+    plan = plan_for(
+        source,
+        [harness("cursor", style="mdc")],
+        include_skills=False,
+        tag_selector=compile_mod.TagSelector(include=("mr-diff",)),
+    )
+    dest = tmp_path / "out"
+    assert export_mod.run_export(plan, dest) == 0
+
+    rules_dir = dest / "cursor" / "rules"
+    assert (rules_dir / "needs-cli.mdc").exists()
+    assert not (rules_dir / "plain.mdc").exists()
 
 
 def test_broken_symlink_fails(tmp_path: Path) -> None:

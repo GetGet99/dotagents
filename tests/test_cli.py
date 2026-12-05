@@ -70,6 +70,58 @@ def test_build_uses_registered_sources(tmp_path: Path, monkeypatch: pytest.Monke
     assert "## r" in out.read_text(encoding="utf-8")
 
 
+def test_build_include_tags_filters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    config_dir = tmp_path / "cfg"
+    source = tmp_path / "source"
+    rules = source / "rules"
+    rules.mkdir(parents=True)
+    (rules / "needs.mdc").write_text(
+        "---\ntags: [mr-diff]\nalwaysApply: true\n---\n\n# N\n",
+        encoding="utf-8",
+    )
+    (rules / "plain.mdc").write_text(
+        "---\nalwaysApply: true\n---\n\n# P\n",
+        encoding="utf-8",
+    )
+
+    assert main(["--config-dir", str(config_dir), "source", "add", str(source)]) == 0
+    assert main(["--config-dir", str(config_dir), "harness", "enable", "opencode"]) == 0
+
+    assert (
+        main(
+            [
+                "--config-dir",
+                str(config_dir),
+                "build",
+                "--include-tags",
+                "mr-diff",
+            ]
+        )
+        == 0
+    )
+    out = config_dir / "build" / "autogen-opencode.md"
+    text = out.read_text(encoding="utf-8")
+    assert "## needs" in text
+    assert "plain" not in text
+
+    assert (
+        main(
+            [
+                "--config-dir",
+                str(config_dir),
+                "build",
+                "--exclude-tags",
+                "mr-diff",
+            ]
+        )
+        == 0
+    )
+    text = out.read_text(encoding="utf-8")
+    assert "## plain" in text
+    assert "needs" not in text
+
+
 def test_build_source_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     config_dir = tmp_path / "cfg"
@@ -340,6 +392,44 @@ def test_export_cli_creates_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyP
         )
         == 0
     )
+
+
+def test_export_exclude_tags_filters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    config_dir = tmp_path / "cfg"
+    source = tmp_path / "source"
+    rules = source / "rules"
+    rules.mkdir(parents=True)
+    (rules / "needs.mdc").write_text(
+        "---\ntags: [mr-diff]\nalwaysApply: true\n---\n\n# N\n",
+        encoding="utf-8",
+    )
+    (rules / "plain.mdc").write_text(
+        "---\nalwaysApply: true\n---\n\n# P\n",
+        encoding="utf-8",
+    )
+    dest = tmp_path / "snapshot"
+
+    assert main(["--config-dir", str(config_dir), "source", "add", str(source)]) == 0
+    assert (
+        main(
+            [
+                "--config-dir",
+                str(config_dir),
+                "export",
+                str(dest),
+                "--harness",
+                "opencode",
+                "--exclude-tags",
+                "mr-diff",
+            ]
+        )
+        == 0
+    )
+    agents = dest / "opencode" / "AGENTS.md"
+    text = agents.read_text(encoding="utf-8")
+    assert "## plain" in text
+    assert "needs" not in text
 
 
 def test_export_cli_all_includes_disabled_harnesses(

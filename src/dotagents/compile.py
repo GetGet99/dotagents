@@ -60,7 +60,7 @@ from dotagents import config as config_mod
 from dotagents import harness as harness_mod
 
 ALLOWED_FRONTMATTER_KEYS: frozenset[str] = frozenset(
-    {"alwaysApply", "description", "platforms", "globs"}
+    {"alwaysApply", "description", "platforms", "globs", "tags"}
 )
 
 FRONTMATTER_RE = re.compile(
@@ -90,6 +90,7 @@ class Rule:
     description: str | None
     platforms: tuple[str, ...] | None  # None = everywhere
     globs: tuple[str, ...]  # () = no restriction
+    tags: tuple[str, ...] = ()  # () = untagged
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +101,7 @@ class Skill:
     source_dir: Path  # absolute, resolved
     description: str | None
     platforms: tuple[str, ...] | None  # None = universal
+    tags: tuple[str, ...] = ()  # () = untagged
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +117,38 @@ class Source:
     @property
     def skills_dir(self) -> Path:
         return self.path / "skills"
+
+
+@dataclass(frozen=True, slots=True)
+class TagSelector:
+    """Select content by tag, independent of per-harness ``platforms``.
+
+    ``include`` is a strict whitelist: when non-empty, only content carrying at
+    least one of the tags is kept, and untagged content is dropped. ``exclude``
+    is a blacklist: content carrying any excluded tag is dropped (untagged
+    content is never affected by ``exclude``). Exclude wins on a tie.
+    """
+
+    include: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+
+    def select(self, tags: tuple[str, ...]) -> bool:
+        if self.exclude and any(tag in self.exclude for tag in tags):
+            return False
+        if self.include and not any(tag in self.include for tag in tags):
+            return False
+        return True
+
+
+def make_tag_selector(
+    include: Sequence[str] | None,
+    exclude: Sequence[str] | None,
+) -> TagSelector:
+    """Build a :class:`TagSelector` from optional CLI tag lists."""
+    return TagSelector(
+        include=tuple(tag for tag in (include or ()) if tag),
+        exclude=tuple(tag for tag in (exclude or ()) if tag),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +175,7 @@ class CompileConfig:
     prune_stale: bool = True
     create_target_dirs: bool = True
     enable_skills: bool = True
+    tag_selector: TagSelector = TagSelector()
 
 
 # ---------------------------------------------------------------------------
@@ -163,6 +198,23 @@ def normalize_globs(raw: object, path: Path) -> tuple[str, ...]:
             normalized.append(item.strip())
         return tuple(normalized)
     raise ValueError(f"{path}: 'globs' must be a string or list of strings")
+
+
+def normalize_tags(raw: object, path: Path) -> tuple[str, ...]:
+    """Normalize ``tags`` to a tuple of non-empty strings; absent/empty => ()."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError(f"{path}: 'tags' must be a list of strings")
+    normalized: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(f"{path}: 'tags' items must be strings")
+        tag = item.strip()
+        if not tag:
+            raise ValueError(f"{path}: 'tags' items must be non-empty strings")
+        normalized.append(tag)
+    return tuple(normalized)
 
 
 def normalize_platforms(raw: object, path: Path) -> tuple[str, ...] | None:
@@ -233,6 +285,7 @@ def parse_rule(path: Path) -> Rule:
 
     platforms = normalize_platforms(fm.get("platforms"), path)
     globs = normalize_globs(fm.get("globs"), path)
+    tags = normalize_tags(fm.get("tags"), path)
 
     title: str | None = None
     title_match = TITLE_RE.search(body)
@@ -253,6 +306,7 @@ def parse_rule(path: Path) -> Rule:
         description=description,
         platforms=platforms,
         globs=globs,
+        tags=tags,
     )
 
 
@@ -322,6 +376,7 @@ def parse_skill(skill_dir: Path) -> Skill:
         raise ValueError(f"{path}: 'description' must be a non-empty string")
 
     platforms = normalize_platforms(fm.get("platforms"), path)
+    tags = normalize_tags(fm.get("tags"), path)
 
     try:
         source_dir = skill_dir.resolve()
@@ -333,6 +388,7 @@ def parse_skill(skill_dir: Path) -> Skill:
         source_dir=source_dir,
         description=desc_raw.strip(),
         platforms=platforms,
+        tags=tags,
     )
 
 
@@ -565,6 +621,8 @@ def load_config(
     cwd: Path,
     cli_output_dir: Path | None = None,
     cli_no_skills: bool = False,
+    cli_include_tags: Sequence[str] | None = None,
+    cli_exclude_tags: Sequence[str] | None = None,
 ) -> CompileConfig:
     """Resolve configuration with documented precedence.
 
@@ -594,6 +652,7 @@ def load_config(
         prune_stale=prune_raw,
         create_target_dirs=create_raw,
         enable_skills=not cli_no_skills,
+        tag_selector=make_tag_selector(cli_include_tags, cli_exclude_tags),
     )
 
 
@@ -931,14 +990,23 @@ def run(config: CompileConfig, *, check: bool = False, dry_run: bool = False) ->
     """Execute generation + symlink sync. Returns process exit code."""
     effective_dry = dry_run or check
     sources = existing_sources(config.sources)
-    rules = load_rules(sources)
-    skills = load_skills(sources) if config.enable_skills else []
+    loaded_rules = load_rules(sources)
+    loaded_skills = load_skills(sources) if config.enable_skills else []
     logger.info(
         "loaded %d rule(s), %d skill(s) from %d source(s)",
-        len(rules),
-        len(skills),
+        len(loaded_rules),
+        len(loaded_skills),
         len(sources),
     )
+
+    selector = config.tag_selector
+    rules = [rule for rule in loaded_rules if selector.select(rule.tags)]
+    skills = [skill for skill in loaded_skills if selector.select(skill.tags)]
+    if selector.include or selector.exclude:
+        if loaded_rules and not rules:
+            logger.warning("tag selection excluded all rules")
+        if loaded_skills and not skills:
+            logger.warning("tag selection excluded all skills")
 
     changed = False
 

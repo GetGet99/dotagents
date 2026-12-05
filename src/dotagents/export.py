@@ -88,11 +88,19 @@ def build_export_plan(
     harnesses: Sequence[ExportHarness],
     *,
     include_skills: bool,
+    tag_selector: compile_mod.TagSelector = compile_mod.TagSelector(),
 ) -> ExportPlan:
     """Build a deterministic export plan from *sources* and *harnesses*."""
     existing = compile_mod.existing_sources(sources)
-    rules = compile_mod.load_rules(existing)
-    skills = compile_mod.load_skills(existing) if include_skills else []
+    loaded_rules = compile_mod.load_rules(existing)
+    loaded_skills = compile_mod.load_skills(existing) if include_skills else []
+    rules = [rule for rule in loaded_rules if tag_selector.select(rule.tags)]
+    skills = [skill for skill in loaded_skills if tag_selector.select(skill.tags)]
+    if tag_selector.include or tag_selector.exclude:
+        if loaded_rules and not rules:
+            logger.warning("tag selection excluded all rules")
+        if loaded_skills and not skills:
+            logger.warning("tag selection excluded all skills")
     logger.info(
         "exporting %d rule(s), %d skill(s) to %d harness(es)",
         len(rules),

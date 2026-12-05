@@ -47,13 +47,19 @@ dotagents source list
 dotagents harness enable opencode             # built-ins start disabled
 dotagents build                               # generate files + symlinks
 dotagents build --check                       # CI: fail if outputs differ
+dotagents build --include-tags mr-diff        # only tagged rules/skills
 dotagents export ~/dotagents-export           # portable snapshot for another machine
+dotagents export ./snapshot --exclude-tags cli
 dotagents source remove ~/Codes/agent-content-2
 ```
 
 `dotagents build --source DIR` uses a one-off source instead of the registered
 ones. With no registered sources, `build` falls back to the current directory
 when it contains `rules/` or `skills/`.
+
+Both `build` and `export` accept repeatable `--include-tags` and
+`--exclude-tags` flags to conditionally select content by tag (see
+[Tag filtering](#tag-filtering)).
 
 ## Harnesses
 
@@ -104,6 +110,33 @@ For each enabled harness, `build` writes:
 
 `platforms` in rule and skill frontmatter accepts harness names, including
 custom ones. Omit `platforms` for content that applies everywhere.
+
+## Tag filtering
+
+Some content depends on external capabilities — for example, a skill that
+requires a `mr-diff` CLI that cannot be installed on every machine. Tag that
+content with a `tags` frontmatter list on rules (`rules/*.mdc`) and skills
+(`skills/<name>/SKILL.md`):
+
+```yaml
+---
+tags: [mr-diff, cli]
+alwaysApply: true
+---
+```
+
+Then select content in `build` or `export`:
+
+* `--include-tags TAG` (repeatable) is a strict whitelist: when non-empty, only
+  content carrying at least one of the named tags is included, and untagged
+  content is dropped.
+* `--exclude-tags TAG` (repeatable) is a blacklist: content carrying any named
+  tag is excluded (untagged content is never affected).
+
+Tags select content globally before per-harness `platforms` filtering, so the
+two compose: a rule must match the tag selection and the harness's `platforms`
+to be delivered. If a selection filters out all rules or skills, dotagents logs
+a warning.
 
 Disabled harnesses are skipped, and their managed symlinks and generated files
 are pruned on the next `build` (regular files are never touched).

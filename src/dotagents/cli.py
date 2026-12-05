@@ -80,6 +80,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     build.add_argument("--no-skills", action="store_true", help="skip skills symlink management")
     build.add_argument(
+        "--include-tags",
+        action="append",
+        default=None,
+        metavar="TAG",
+        help="only include content tagged with this tag (repeatable); untagged content is excluded",
+    )
+    build.add_argument(
+        "--exclude-tags",
+        action="append",
+        default=None,
+        metavar="TAG",
+        help="exclude content tagged with this tag (repeatable)",
+    )
+    build.add_argument(
         "--check",
         action="store_true",
         help="exit 1 if generated files would change (no writes)",
@@ -122,6 +136,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="use this source for this run instead of the registered sources (repeatable)",
     )
     export.add_argument("--no-skills", action="store_true", help="export rules only")
+    export.add_argument(
+        "--include-tags",
+        action="append",
+        default=None,
+        metavar="TAG",
+        help="only include content tagged with this tag (repeatable); untagged content is excluded",
+    )
+    export.add_argument(
+        "--exclude-tags",
+        action="append",
+        default=None,
+        metavar="TAG",
+        help="exclude content tagged with this tag (repeatable)",
+    )
     mode = export.add_mutually_exclusive_group()
     mode.add_argument(
         "--check",
@@ -362,6 +390,8 @@ def _cmd_build(args: argparse.Namespace, config_dir: Path) -> int:
         cwd=cwd,
         cli_output_dir=args.output_dir,
         cli_no_skills=args.no_skills,
+        cli_include_tags=args.include_tags,
+        cli_exclude_tags=args.exclude_tags,
     )
     return compile_mod.run(config, check=args.check, dry_run=args.dry_run)
 
@@ -388,6 +418,7 @@ def _cmd_export(args: argparse.Namespace, config_dir: Path) -> int:
         [compile_mod.Source(path) for path in source_paths],
         harnesses,
         include_skills=not args.no_skills,
+        tag_selector=compile_mod.make_tag_selector(args.include_tags, args.exclude_tags),
     )
     return export_mod.run_export(
         plan,

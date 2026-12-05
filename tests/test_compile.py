@@ -11,6 +11,7 @@ from dotagents.compile import (
     CompileConfig,
     HarnessConfig,
     Source,
+    TagSelector,
     applies_to,
     demote_headings,
     existing_sources,
@@ -19,6 +20,7 @@ from dotagents.compile import (
     load_rules,
     load_skills,
     normalize_globs,
+    normalize_tags,
     parse_rule,
     parse_skill,
     prune_harness_artifacts,
@@ -131,6 +133,34 @@ def test_always_apply_must_be_bool(tmp_path: Path) -> None:
         parse_rule(path)
 
 
+def test_rule_tags_parsed(tmp_path: Path) -> None:
+    path = write_rule(tmp_path, "r", "tags:\n- mr-diff\n- cli")
+    assert parse_rule(path).tags == ("mr-diff", "cli")
+    inline = write_rule(tmp_path, "i", "tags: [mr-diff]")
+    assert parse_rule(inline).tags == ("mr-diff",)
+    empty = write_rule(tmp_path, "e", "tags: []")
+    assert parse_rule(empty).tags == ()
+    untagged = write_rule(tmp_path, "u", "alwaysApply: true")
+    assert parse_rule(untagged).tags == ()
+
+
+def test_normalize_tags_rejects_invalid_types(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="tags"):
+        normalize_tags("mr-diff", tmp_path)
+    with pytest.raises(ValueError, match="tags"):
+        normalize_tags([123], tmp_path)
+    with pytest.raises(ValueError, match="tags"):
+        normalize_tags([""], tmp_path)
+    assert normalize_tags([], tmp_path) == ()
+
+
+def test_parse_skill_tags(tmp_path: Path) -> None:
+    skill_dir = write_skill(tmp_path, "s", "name: s\ndescription: d\ntags:\n- mr-diff")
+    assert parse_skill(skill_dir).tags == ("mr-diff",)
+    plain = write_skill(tmp_path, "p", "name: p\ndescription: d")
+    assert parse_skill(plain).tags == ()
+
+
 # --- filtering / rendering --------------------------------------------------
 
 
@@ -162,6 +192,35 @@ def test_whitelist_filter(tmp_path: Path) -> None:
     assert not applies_to(cursor_only, "opencode")
     everywhere = make_rule(tmp_path, "e", platforms=None)
     assert applies_to(everywhere, "codex")
+
+
+def test_tag_selector_default_selects_everything() -> None:
+    selector = TagSelector()
+    assert selector.select(())
+    assert selector.select(("a",))
+
+
+def test_tag_selector_strict_whitelist_drops_untagged() -> None:
+    selector = TagSelector(include=("mr-diff",))
+    assert selector.select(("mr-diff",))
+    assert selector.select(("mr-diff", "other"))
+    assert not selector.select(("other",))
+    assert not selector.select(())
+
+
+def test_tag_selector_exclude_is_blacklist() -> None:
+    selector = TagSelector(exclude=("secret",))
+    assert selector.select(())
+    assert selector.select(("public",))
+    assert not selector.select(("secret",))
+    assert not selector.select(("public", "secret"))
+
+
+def test_tag_selector_combined_exclude_wins() -> None:
+    selector = TagSelector(include=("go",), exclude=("skip",))
+    assert selector.select(("go",))
+    assert not selector.select(("go", "skip"))
+    assert not selector.select(("other",))
 
 
 def test_render_platform_excludes_others(tmp_path: Path) -> None:
@@ -684,3 +743,56 @@ def test_run_duplicate_skill_writes_nothing(
         run(config)
     assert harness.rule_output is not None
     assert not harness.rule_output.exists()
+
+
+def test_run_tag_selector_filters_rules_and_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    source = tmp_path / "source"
+    write_rule(source / "rules", "needs-cli", "tags: [mr-diff]\nalwaysApply: true")
+    write_rule(source / "rules", "plain", "alwaysApply: true")
+    write_skill(
+        source / "skills",
+        "needs-cli-skill",
+        "tags: [mr-diff]\nname: needs-cli-skill\ndescription: d",
+    )
+    write_skill(source / "skills", "plain-skill", "name: plain-skill\ndescription: d")
+
+    harness = make_harness(tmp_path)
+    config = CompileConfig(
+        sources=(make_source(source),),
+        harnesses=(harness,),
+        output_dir=tmp_path / "out",
+        tag_selector=TagSelector(exclude=("mr-diff",)),
+    )
+    assert run(config) == 0
+
+    assert harness.rule_output is not None
+    content = harness.rule_output.read_text(encoding="utf-8")
+    assert "## plain" in content
+    assert "needs-cli" not in content
+    assert (harness.skills_dir / "plain-skill").is_symlink()
+    assert not (harness.skills_dir / "needs-cli-skill").exists()
+
+
+def test_run_tag_selector_filters_mdc_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    source = tmp_path / "source"
+    write_rule(source / "rules", "needs-cli", "tags: [mr-diff]\nalwaysApply: true")
+    write_rule(source / "rules", "plain", "alwaysApply: true")
+
+    mdc = make_harness(tmp_path, "h1", rule_style="mdc")
+    config = CompileConfig(
+        sources=(make_source(source),),
+        harnesses=(mdc,),
+        output_dir=tmp_path / "out",
+        tag_selector=TagSelector(include=("mr-diff",)),
+    )
+    assert run(config) == 0
+
+    assert mdc.rules_dir is not None
+    assert (mdc.rules_dir / "needs-cli.mdc").is_symlink()
+    assert not (mdc.rules_dir / "plain.mdc").exists()
