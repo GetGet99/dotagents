@@ -102,7 +102,7 @@ def test_single_export_is_regular_file_and_inlines_lazy_rules(tmp_path: Path) ->
 def test_mdc_export_copies_matching_rules_only(tmp_path: Path) -> None:
     source = tmp_path / "source"
     cursor_rule = write_rule(source, "cursor", "platforms: [cursor]")
-    other_rule = write_rule(source, "other", "platforms: [opencode]")
+    write_rule(source, "other", "platforms: [opencode]")
     universal = write_rule(source, "universal")
 
     plan = plan_for(source, [harness("cursor", style="mdc")], include_skills=False)
