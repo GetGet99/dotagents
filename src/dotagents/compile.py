@@ -1,7 +1,8 @@
 """Compile rules and skills from one or more sources for enabled harnesses.
 
 A source is a directory containing ``rules/*.mdc`` and/or
-``skills/<name>/SKILL.md`` (which may be nested any depth under ``skills/``).
+``skills/`` (either ``skills/<name>/SKILL.md`` directories or
+``skills/<name>.skill.md`` files, nested any depth).
 Sources are registered with
 ``dotagents source add`` and read from the per-user config directory (see
 :mod:`dotagents.config`).
@@ -17,11 +18,16 @@ Source of truth for rules: `rules/*.mdc` files with YAML frontmatter::
 
     # Rule body (markdown)
 
-Source of truth for skills: `skills/<name>/SKILL.md` (Agent Skills format),
-where the skill directory may be nested any depth under ``skills/``.
-Only ``platforms`` is interpreted (same semantics as rules); ``name`` and
-``description`` are required by the skills spec and validated. All other
-frontmatter keys pass through untouched.
+Source of truth for skills, in one of two forms:
+* `skills/<name>/SKILL.md` (Agent Skills format), where the skill directory
+  may be nested any depth under ``skills/``.
+* `skills/<name>.skill.md`: a single file that is the equivalent of a skill
+  directory containing only a ``SKILL.md``. dotagents "wraps" it into a
+  directory (`skills/<name>/SKILL.md`) when building or exporting.
+For both forms only ``platforms`` is interpreted (same semantics as rules);
+``name`` and ``description`` are required by the skills spec and validated.
+For ``<name>.skill.md`` files the name comes from the filename unless ``name``
+appears in the frontmatter. All other frontmatter keys pass through untouched.
 
 Harnesses are declared in ``harnesses.toml`` (see :mod:`dotagents.harness`).
 Each enabled harness receives rules and skills as follows:
@@ -51,7 +57,7 @@ import logging
 import os
 import re
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import yaml
@@ -69,6 +75,9 @@ FRONTMATTER_RE = re.compile(
 )
 HEADING_RE = re.compile(r"^(?P<hashes>#{1,6})\s+(?P<text>.*)$")
 TITLE_RE = re.compile(r"^#\s+(?P<title>.+?)\s*$", re.MULTILINE)
+
+SKILL_FILENAME = "SKILL.md"
+SKILL_FILE_SUFFIX = ".skill.md"
 
 logger = logging.getLogger("compile")
 
@@ -95,12 +104,18 @@ class Rule:
 
 @dataclass(frozen=True, slots=True)
 class Skill:
-    """A single `skills/<name>/` directory with a `SKILL.md` file."""
+    """A single skill: either a `skills/<name>/` directory or a `name.skill.md` file.
 
-    name: str  # directory name (filesystem reality wins over frontmatter)
-    source_dir: Path  # absolute, resolved
+    Exactly one of :attr:`source_dir` and :attr:`source_file` is set. The
+    directory form is the classic Agent Skills layout; the file form is a
+    single ``SKILL.md`` that dotagents wraps into a directory on build/export.
+    """
+
+    name: str  # filesystem reality wins over frontmatter
     description: str | None
     platforms: tuple[str, ...] | None  # None = universal
+    source_dir: Path | None = None  # absolute, resolved directory (dir form)
+    source_file: Path | None = None  # absolute, resolved `.skill.md` file
     tags: tuple[str, ...] = ()  # () = untagged
 
 
@@ -353,11 +368,34 @@ def parse_skill_frontmatter(text: str, path: Path) -> dict[str, object]:
     return {str(k): v for k, v in loaded.items()}
 
 
+def _build_skill(
+    name: str,
+    fm: dict[str, object],
+    path: Path,
+    *,
+    source_dir: Path | None,
+    source_file: Path | None,
+) -> Skill:
+    desc_raw: object = fm.get("description")
+    if not isinstance(desc_raw, str) or not desc_raw.strip():
+        raise ValueError(f"{path}: 'description' must be a non-empty string")
+    platforms = normalize_platforms(fm.get("platforms"), path)
+    tags = normalize_tags(fm.get("tags"), path)
+    return Skill(
+        name=name,
+        description=desc_raw.strip(),
+        platforms=platforms,
+        source_dir=source_dir,
+        source_file=source_file,
+        tags=tags,
+    )
+
+
 def parse_skill(skill_dir: Path) -> Skill:
     """Parse one `skills/<name>/` directory into a :class:`Skill`."""
-    path = skill_dir / "SKILL.md"
+    path = skill_dir / SKILL_FILENAME
     if not path.is_file():
-        raise ValueError(f"{skill_dir}: missing SKILL.md")
+        raise ValueError(f"{skill_dir}: missing {SKILL_FILENAME}")
     fm = parse_skill_frontmatter(path.read_text(encoding="utf-8"), path)
 
     name_raw: object = fm.get("name")
@@ -371,33 +409,57 @@ def parse_skill(skill_dir: Path) -> Skill:
             skill_dir.name,
         )
 
-    desc_raw: object = fm.get("description")
-    if not isinstance(desc_raw, str) or not desc_raw.strip():
-        raise ValueError(f"{path}: 'description' must be a non-empty string")
-
-    platforms = normalize_platforms(fm.get("platforms"), path)
-    tags = normalize_tags(fm.get("tags"), path)
-
     try:
         source_dir = skill_dir.resolve()
     except OSError:
         source_dir = skill_dir.absolute()
 
-    return Skill(
-        name=skill_dir.name,
+    return _build_skill(
+        skill_dir.name,
+        fm,
+        path,
         source_dir=source_dir,
-        description=desc_raw.strip(),
-        platforms=platforms,
-        tags=tags,
+        source_file=None,
     )
 
 
-def iter_skill_dirs(skills_dir: Path) -> Iterator[Path]:
-    """Yield every directory under ``skills_dir`` that contains a ``SKILL.md``.
+def parse_skill_file(path: Path) -> Skill:
+    """Parse one `<name>.skill.md` file into a :class:`Skill`."""
+    if not path.name.endswith(SKILL_FILE_SUFFIX):
+        raise ValueError(f"{path}: expected a `<name>.skill.md` file")
+    name = path.name[: -len(SKILL_FILE_SUFFIX)]
+    if not name:
+        raise ValueError(f"{path}: empty skill name")
+    fm = parse_skill_frontmatter(path.read_text(encoding="utf-8"), path)
 
-    Skills may nest arbitrarily deep below ``skills/``; any directory with a
-    ``SKILL.md`` is treated as a skill. Intermediate grouping directories
-    without a ``SKILL.md`` are traversed but not yielded. Siblings are visited
+    fm_name: object = fm.get("name")
+    if fm_name is not None:
+        if not isinstance(fm_name, str) or not fm_name.strip():
+            raise ValueError(f"{path}: 'name' must be a non-empty string")
+        if fm_name.strip() != name:
+            logger.warning(
+                "%s: frontmatter name %r != filename %r; using filename",
+                path,
+                fm_name.strip(),
+                name,
+            )
+
+    try:
+        source_file = path.resolve()
+    except OSError:
+        source_file = path.absolute()
+
+    return _build_skill(name, fm, path, source_dir=None, source_file=source_file)
+
+
+def iter_skill_sources(skills_dir: Path) -> Iterator[tuple[str, Path]]:
+    """Yield every skill under ``skills_dir`` as ``(kind, path)``.
+
+    ``kind`` is ``"dir"`` for a directory containing a ``SKILL.md`` or
+    ``"file"`` for a `<name>.skill.md` file. Skills may nest arbitrarily deep
+    below ``skills/``; any directory with a ``SKILL.md`` or any ``*.skill.md``
+    file is treated as a skill. Intermediate grouping directories without a
+    ``SKILL.md`` are traversed but not yielded. Siblings are visited
     breadth-first in alphabetical order, so a flat layout yields exactly the
     same order as before nesting was supported.
     """
@@ -405,12 +467,15 @@ def iter_skill_dirs(skills_dir: Path) -> Iterator[Path]:
     while queue:
         directory = queue.pop(0)
         for entry in sorted(directory.iterdir()):
-            if not entry.is_dir() or entry.name.startswith((".", "_")):
+            if entry.name.startswith((".", "_")):
                 continue
-            if (entry / "SKILL.md").is_file():
-                yield entry
-            else:
-                queue.append(entry)
+            if entry.is_dir():
+                if (entry / SKILL_FILENAME).is_file():
+                    yield ("dir", entry)
+                else:
+                    queue.append(entry)
+            elif entry.is_file() and entry.name.endswith(SKILL_FILE_SUFFIX):
+                yield ("file", entry)
 
 
 def load_skills(sources: Sequence[Source]) -> list[Skill]:
@@ -423,12 +488,14 @@ def load_skills(sources: Sequence[Source]) -> list[Skill]:
             logger.debug("source has no skills directory: %s", source.path)
             continue
         seen_skills_dir = True
-        for skill_dir in iter_skill_dirs(skills_dir):
-            skill = parse_skill(skill_dir)
+        for kind, path in iter_skill_sources(skills_dir):
+            skill = parse_skill(path) if kind == "dir" else parse_skill_file(path)
             existing = by_name.get(skill.name)
             if existing is not None:
+                existing_src = existing.source_dir or existing.source_file
+                new_src = skill.source_dir or skill.source_file
                 raise ValueError(
-                    f"duplicate skill {skill.name!r}: {existing.source_dir} and {skill.source_dir}"
+                    f"duplicate skill {skill.name!r}: {existing_src} and {new_src}"
                 )
             by_name[skill.name] = skill
     skills = list(by_name.values())
@@ -451,9 +518,13 @@ def scan_source_names(source: Source) -> tuple[list[str], list[str]]:
         if source.rules_dir.is_dir()
         else []
     )
-    names = (
-        [d.name for d in iter_skill_dirs(source.skills_dir)] if source.skills_dir.is_dir() else []
-    )
+    names: list[str] = []
+    if source.skills_dir.is_dir():
+        for kind, path in iter_skill_sources(source.skills_dir):
+            if kind == "dir":
+                names.append(path.name)
+            else:
+                names.append(path.name[: -len(SKILL_FILE_SUFFIX)])
     return slugs, names
 
 
@@ -860,7 +931,7 @@ def sync_skill_links(
 ) -> tuple[int, int, int]:
     """Sync skill directory symlinks; return ``(created, kept, pruned)``."""
     selected = [s for s in skills if skill_applies_to(s, harness_name)]
-    expected: dict[str, Path] = {s.name: s.source_dir for s in selected}
+    expected: dict[str, Path] = {s.name: s.source_dir for s in selected if s.source_dir is not None}
     return sync_link_dir(
         expected,
         target_dir,
@@ -870,6 +941,33 @@ def sync_skill_links(
         prune_stale=prune_stale,
         create_dir=create_dir,
     )
+
+
+def materialize_file_skills(
+    skills: Sequence[Skill],
+    output_dir: Path,
+    *,
+    dry_run: bool = False,
+) -> tuple[list[Skill], bool]:
+    """Wrap `.skill.md` skills into directories; return ``(skills, changed)``.
+
+    Each file-form skill is written to ``<output_dir>/skills/<name>/SKILL.md``
+    and returned as a directory-form skill pointing at that directory, so build
+    symlinks can target a real directory. ``changed`` reflects whether any
+    materialized file would be written.
+    """
+    materialized: list[Skill] = []
+    changed = False
+    for skill in skills:
+        if skill.source_file is None:
+            materialized.append(skill)
+            continue
+        dest = output_dir / "skills" / skill.name / SKILL_FILENAME
+        content = skill.source_file.read_text(encoding="utf-8")
+        if write_if_changed(dest, content, dry_run=dry_run):
+            changed = True
+        materialized.append(replace(skill, source_dir=dest.parent, source_file=None))
+    return materialized, changed
 
 
 def _resolve(path: Path) -> Path:
@@ -1006,7 +1104,14 @@ def run(config: CompileConfig, *, check: bool = False, dry_run: bool = False) ->
         if loaded_skills and not skills:
             logger.warning("tag selection excluded all skills")
 
-    changed = False
+    if config.enable_skills:
+        skills, materialized_changed = materialize_file_skills(
+            skills, config.output_dir, dry_run=effective_dry
+        )
+    else:
+        materialized_changed = False
+
+    changed = materialized_changed
 
     for harness in config.harnesses:
         if not harness.enabled:

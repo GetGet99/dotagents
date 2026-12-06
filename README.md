@@ -24,7 +24,15 @@ Create your folders of skills and rules:
 my-agent-content/
   rules/*.mdc
   skills/<name>/SKILL.md
+  skills/<name>.skill.md
 ```
+
+Skills come in two equivalent forms: a directory `skills/<name>/SKILL.md`
+(classic Agent Skills layout) or a single file `skills/<name>.skill.md`.
+The single-file form is shorthand for a skill directory that contains only a
+`SKILL.md`; dotagents wraps it back into a directory
+(`skills/<name>/SKILL.md`) when building or exporting. Use it when a skill
+needs no companion files.
 
 Then run
 

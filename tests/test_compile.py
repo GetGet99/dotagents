@@ -23,6 +23,7 @@ from dotagents.compile import (
     normalize_tags,
     parse_rule,
     parse_skill,
+    parse_skill_file,
     prune_harness_artifacts,
     render_agents_md,
     run,
@@ -534,6 +535,77 @@ def test_parse_skill_name_mismatch_uses_dir(tmp_path: Path) -> None:
     assert parse_skill(skill_dir).name == "dir-name"
 
 
+def write_skill_file(directory: Path, name: str, frontmatter: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.skill.md"
+    path.write_text(f"---\n{frontmatter}\n---\n\n# {name}\n\nbody\n", encoding="utf-8")
+    return path
+
+
+def test_parse_skill_file_uses_filename_as_name(tmp_path: Path) -> None:
+    path = write_skill_file(tmp_path / "skills", "context-mr", "description: gather MR context")
+    skill = parse_skill_file(path)
+    assert skill.name == "context-mr"
+    assert skill.source_file == path.resolve()
+    assert skill.source_dir is None
+    assert skill.description == "gather MR context"
+    assert skill.platforms is None
+
+
+def test_parse_skill_file_platforms_and_tags(tmp_path: Path) -> None:
+    path = write_skill_file(
+        tmp_path / "skills",
+        "mr-diff",
+        "description: d\nplatforms: [codex]\ntags:\n- mr-diff",
+    )
+    skill = parse_skill_file(path)
+    assert skill.platforms == ("codex",)
+    assert skill.tags == ("mr-diff",)
+    assert skill_applies_to(skill, "codex")
+    assert not skill_applies_to(skill, "opencode")
+
+
+def test_parse_skill_file_requires_description(tmp_path: Path) -> None:
+    path = write_skill_file(tmp_path / "skills", "s", "name: s")
+    with pytest.raises(ValueError, match="description"):
+        parse_skill_file(path)
+
+
+def test_parse_skill_file_name_mismatch_uses_filename(tmp_path: Path) -> None:
+    path = write_skill_file(tmp_path / "skills", "file-name", "name: other\ndescription: d")
+    assert parse_skill_file(path).name == "file-name"
+
+
+def test_parse_skill_file_rejects_bad_suffix(tmp_path: Path) -> None:
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    path = skills_dir / "bad.md"
+    path.write_text("---\ndescription: d\n---\n\n# bad\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="skill.md"):
+        parse_skill_file(path)
+
+
+def test_load_skills_discovers_file_skills(tmp_path: Path) -> None:
+    skills_dir = tmp_path / "skills"
+    write_skill(skills_dir, "dir-skill", "name: dir-skill\ndescription: d")
+    write_skill_file(skills_dir, "file-skill", "description: d")
+    write_skill_file(skills_dir / "group", "nested-file", "description: d")
+    skills = load_skills([make_source(tmp_path)])
+    assert [s.name for s in skills] == ["dir-skill", "file-skill", "nested-file"]
+    by_name = {s.name: s for s in skills}
+    assert by_name["file-skill"].source_dir is None
+    assert by_name["file-skill"].source_file is not None
+    assert by_name["nested-file"].source_file is not None
+
+
+def test_scan_source_names_includes_file_skills(tmp_path: Path) -> None:
+    skills_dir = tmp_path / "skills"
+    write_skill_file(skills_dir, "alpha", "description: d")
+    write_skill(skills_dir, "beta", "name: beta\ndescription: d")
+    _, names = scan_source_names(make_source(tmp_path))
+    assert names == ["alpha", "beta"]
+
+
 def test_load_skills_skips_dirs_without_skill_md(tmp_path: Path) -> None:
     skills_dir = tmp_path / "skills"
     write_skill(skills_dir, "good", "name: good\ndescription: d")
@@ -625,6 +697,27 @@ def test_sync_skill_links_prunes_and_keeps_regular_dirs(tmp_path: Path) -> None:
     assert pruned == 1
     assert created == 1
     assert kept == 0
+
+
+def test_run_materializes_file_skills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    source = tmp_path / "source"
+    write_rule(source / "rules", "r", "alwaysApply: true")
+    write_skill_file(source / "skills", "tool", "description: a skill")
+    harness_ = make_harness(tmp_path)
+    output_dir = tmp_path / "out"
+    config = CompileConfig(
+        sources=(make_source(source),),
+        harnesses=(harness_,),
+        output_dir=output_dir,
+    )
+    assert run(config) == 0
+    materialized = output_dir / "skills" / "tool" / "SKILL.md"
+    assert materialized.is_file()
+    link = harness_.skills_dir / "tool"
+    assert link.is_symlink()
+    assert link.resolve() == materialized.parent.resolve()
+    assert "a skill" in materialized.read_text(encoding="utf-8")
 
 
 # --- run ------------------------------------------------------------------

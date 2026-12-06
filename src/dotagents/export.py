@@ -171,7 +171,20 @@ def _plan_skills(
 ) -> None:
     selected = [skill for skill in skills if compile_mod.skill_applies_to(skill, harness.name)]
     for skill in selected:
-        _copy_tree(skill.source_dir, f"{harness.name}/skills/{skill.name}", files, dirs)
+        if skill.source_dir is not None:
+            _copy_tree(skill.source_dir, f"{harness.name}/skills/{skill.name}", files, dirs)
+        else:
+            if skill.source_file is None:
+                raise ValueError(f"skill {skill.name!r} has no source")
+            rel_root = f"{harness.name}/skills/{skill.name}"
+            dirs.add(rel_root)
+            _add_file(
+                files,
+                ExportFile(
+                    path=f"{rel_root}/{compile_mod.SKILL_FILENAME}",
+                    source=skill.source_file,
+                ),
+            )
 
 
 def _copy_tree(

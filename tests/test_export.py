@@ -47,6 +47,25 @@ def write_skill(
     return skill
 
 
+def write_skill_file(
+    root: Path,
+    name: str,
+    *,
+    platforms: str | None = None,
+    tags: str | None = None,
+) -> Path:
+    skills = root / "skills"
+    skills.mkdir(parents=True, exist_ok=True)
+    frontmatter = f"description: {name} skill"
+    if platforms is not None:
+        frontmatter += f"\nplatforms: [{platforms}]"
+    if tags is not None:
+        frontmatter += f"\ntags: [{tags}]"
+    path = skills / f"{name}.skill.md"
+    path.write_text(f"---\n{frontmatter}\n---\n\n# {name}\n", encoding="utf-8")
+    return path
+
+
 def harness(
     name: str = "opencode",
     *,
@@ -159,6 +178,57 @@ def test_platform_filtered_skills_are_skipped(tmp_path: Path) -> None:
     skills = dest / "opencode" / "skills"
     assert (skills / "everywhere" / "SKILL.md").is_file()
     assert not (skills / "cursor-only").exists()
+
+
+def test_file_skill_export_wraps_into_directory(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    file_skill = write_skill_file(source, "context-mr")
+
+    plan = plan_for(source, [harness()])
+    dest = tmp_path / "out"
+    assert export_mod.run_export(plan, dest) == 0
+
+    exported = dest / "opencode" / "skills" / "context-mr" / "SKILL.md"
+    assert exported.is_file()
+    assert not exported.is_symlink()
+    assert exported.read_bytes() == file_skill.read_bytes()
+
+
+def test_file_skill_export_respects_platforms_and_tags(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    write_skill_file(source, "cursor-only", platforms="cursor")
+    write_skill_file(source, "everywhere")
+    write_skill_file(source, "tagged", tags="mr-diff")
+
+    plan = plan_for(
+        source,
+        [harness("opencode")],
+        tag_selector=compile_mod.TagSelector(exclude=("mr-diff",)),
+    )
+    dest = tmp_path / "out"
+    assert export_mod.run_export(plan, dest) == 0
+
+    skills = dest / "opencode" / "skills"
+    assert (skills / "everywhere" / "SKILL.md").is_file()
+    assert not (skills / "cursor-only").exists()
+    assert not (skills / "tagged").exists()
+
+
+def test_file_skill_export_prunes_stale_wrapped_dir(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    write_skill_file(source, "keep")
+    removed = write_skill_file(source, "remove")
+
+    dest = tmp_path / "out"
+    first = plan_for(source, [harness()])
+    assert export_mod.run_export(first, dest) == 0
+    assert (dest / "opencode" / "skills" / "remove" / "SKILL.md").is_file()
+
+    removed.unlink()
+    second = plan_for(source, [harness()])
+    assert export_mod.run_export(second, dest) == 0
+    assert (dest / "opencode" / "skills" / "keep" / "SKILL.md").is_file()
+    assert not (dest / "opencode" / "skills" / "remove").exists()
 
 
 def test_export_tag_selector_filters_rules_and_skills(tmp_path: Path) -> None:
