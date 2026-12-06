@@ -571,9 +571,20 @@ def test_parse_skill_file_requires_description(tmp_path: Path) -> None:
         parse_skill_file(path)
 
 
-def test_parse_skill_file_name_mismatch_uses_filename(tmp_path: Path) -> None:
+def test_parse_skill_file_name_mismatch_errors(tmp_path: Path) -> None:
     path = write_skill_file(tmp_path / "skills", "file-name", "name: other\ndescription: d")
-    assert parse_skill_file(path).name == "file-name"
+    with pytest.raises(ValueError, match="!= filename"):
+        parse_skill_file(path)
+
+
+def test_parse_skill_file_explicit_name_matches(tmp_path: Path) -> None:
+    path = write_skill_file(tmp_path / "skills", "s", "name: s\ndescription: d")
+    assert parse_skill_file(path).explicit_name is True
+
+
+def test_parse_skill_file_without_name_not_explicit(tmp_path: Path) -> None:
+    path = write_skill_file(tmp_path / "skills", "s", "description: d")
+    assert parse_skill_file(path).explicit_name is False
 
 
 def test_parse_skill_file_rejects_bad_suffix(tmp_path: Path) -> None:
@@ -718,6 +729,29 @@ def test_run_materializes_file_skills(tmp_path: Path, monkeypatch: pytest.Monkey
     assert link.is_symlink()
     assert link.resolve() == materialized.parent.resolve()
     assert "a skill" in materialized.read_text(encoding="utf-8")
+
+
+def test_run_materializes_explicit_name_skill_via_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    source = tmp_path / "source"
+    write_rule(source / "rules", "r", "alwaysApply: true")
+    skill_file = write_skill_file(source / "skills", "tool", "name: tool\ndescription: a skill")
+    harness_ = make_harness(tmp_path)
+    output_dir = tmp_path / "out"
+    config = CompileConfig(
+        sources=(make_source(source),),
+        harnesses=(harness_,),
+        output_dir=output_dir,
+    )
+    assert run(config) == 0
+    materialized = output_dir / "skills" / "tool" / "SKILL.md"
+    assert materialized.is_symlink()
+    assert materialized.resolve() == skill_file.resolve()
+    link = harness_.skills_dir / "tool"
+    assert link.is_symlink()
+    assert link.resolve() == materialized.parent.resolve()
 
 
 # --- run ------------------------------------------------------------------

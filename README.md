@@ -34,6 +34,12 @@ The single-file form is shorthand for a skill directory that contains only a
 (`skills/<name>/SKILL.md`) when building or exporting. Use it when a skill
 needs no companion files.
 
+For a `skills/<name>.skill.md` file, the skill name defaults to the filename.
+Add a `name:` in the frontmatter to make it explicit — it must match the
+filename. When `name:` is present (and matching) dotagents build symlinks the
+materialized `SKILL.md` to the source file; without it, the content is copied.
+A mismatched `name:` is an error.
+
 Then run
 
 ```sh

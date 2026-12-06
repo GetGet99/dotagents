@@ -26,8 +26,10 @@ Source of truth for skills, in one of two forms:
   directory (`skills/<name>/SKILL.md`) when building or exporting.
 For both forms only ``platforms`` is interpreted (same semantics as rules);
 ``name`` and ``description`` are required by the skills spec and validated.
-For ``<name>.skill.md`` files the name comes from the filename unless ``name``
-appears in the frontmatter. All other frontmatter keys pass through untouched.
+For ``<name>.skill.md`` files the name comes from the filename by default;
+if ``name`` appears in the frontmatter it must match the filename, and when
+it does the skill is symlinked to the source during build instead of copied.
+All other frontmatter keys pass through untouched.
 
 Harnesses are declared in ``harnesses.toml`` (see :mod:`dotagents.harness`).
 Each enabled harness receives rules and skills as follows:
@@ -116,6 +118,7 @@ class Skill:
     platforms: tuple[str, ...] | None  # None = universal
     source_dir: Path | None = None  # absolute, resolved directory (dir form)
     source_file: Path | None = None  # absolute, resolved `.skill.md` file
+    explicit_name: bool = False  # file form declared a matching `name:` in frontmatter
     tags: tuple[str, ...] = ()  # () = untagged
 
 
@@ -375,6 +378,7 @@ def _build_skill(
     *,
     source_dir: Path | None,
     source_file: Path | None,
+    explicit_name: bool = False,
 ) -> Skill:
     desc_raw: object = fm.get("description")
     if not isinstance(desc_raw, str) or not desc_raw.strip():
@@ -387,6 +391,7 @@ def _build_skill(
         platforms=platforms,
         source_dir=source_dir,
         source_file=source_file,
+        explicit_name=explicit_name,
         tags=tags,
     )
 
@@ -432,24 +437,30 @@ def parse_skill_file(path: Path) -> Skill:
         raise ValueError(f"{path}: empty skill name")
     fm = parse_skill_frontmatter(path.read_text(encoding="utf-8"), path)
 
+    explicit_name = False
     fm_name: object = fm.get("name")
     if fm_name is not None:
         if not isinstance(fm_name, str) or not fm_name.strip():
             raise ValueError(f"{path}: 'name' must be a non-empty string")
         if fm_name.strip() != name:
-            logger.warning(
-                "%s: frontmatter name %r != filename %r; using filename",
-                path,
-                fm_name.strip(),
-                name,
+            raise ValueError(
+                f"{path}: frontmatter name {fm_name.strip()!r} != filename {name!r}"
             )
+        explicit_name = True
 
     try:
         source_file = path.resolve()
     except OSError:
         source_file = path.absolute()
 
-    return _build_skill(name, fm, path, source_dir=None, source_file=source_file)
+    return _build_skill(
+        name,
+        fm,
+        path,
+        source_dir=None,
+        source_file=source_file,
+        explicit_name=explicit_name,
+    )
 
 
 def iter_skill_sources(skills_dir: Path) -> Iterator[tuple[str, Path]]:
@@ -951,10 +962,12 @@ def materialize_file_skills(
 ) -> tuple[list[Skill], bool]:
     """Wrap `.skill.md` skills into directories; return ``(skills, changed)``.
 
-    Each file-form skill is written to ``<output_dir>/skills/<name>/SKILL.md``
-    and returned as a directory-form skill pointing at that directory, so build
-    symlinks can target a real directory. ``changed`` reflects whether any
-    materialized file would be written.
+    Each file-form skill becomes ``<output_dir>/skills/<name>/SKILL.md`` and is
+    returned as a directory-form skill pointing at that directory, so build
+    symlinks can target a real directory. When the skill declared a matching
+    ``name:`` in frontmatter, ``SKILL.md`` is a symlink to the source file;
+    otherwise the file content is copied. ``changed`` reflects whether any
+    materialized target would be created or updated.
     """
     materialized: list[Skill] = []
     changed = False
@@ -963,11 +976,47 @@ def materialize_file_skills(
             materialized.append(skill)
             continue
         dest = output_dir / "skills" / skill.name / SKILL_FILENAME
-        content = skill.source_file.read_text(encoding="utf-8")
-        if write_if_changed(dest, content, dry_run=dry_run):
-            changed = True
+        if skill.explicit_name:
+            if _materialize_skill_symlink(dest, skill.source_file, dry_run=dry_run):
+                changed = True
+        else:
+            content = skill.source_file.read_text(encoding="utf-8")
+            if write_if_changed(dest, content, dry_run=dry_run):
+                changed = True
         materialized.append(replace(skill, source_dir=dest.parent, source_file=None))
     return materialized, changed
+
+
+def _materialize_skill_symlink(dest: Path, source: Path, *, dry_run: bool) -> bool:
+    """Ensure ``dest`` is a symlink to ``source``; return True when it would change."""
+    if dest.is_symlink():
+        try:
+            if dest.resolve() == source.resolve():
+                return False
+        except OSError:
+            pass
+        if dry_run:
+            logger.info("would update symlink %s -> %s", dest, source)
+        else:
+            dest.unlink()
+            dest.symlink_to(source)
+            logger.info("updated symlink %s -> %s", dest, source)
+        return True
+    if dest.exists():
+        if dry_run:
+            logger.info("would replace %s with symlink -> %s", dest, source)
+        else:
+            dest.unlink()
+            dest.symlink_to(source)
+            logger.info("replaced %s with symlink -> %s", dest, source)
+        return True
+    if dry_run:
+        logger.info("would link %s -> %s", dest, source)
+        return True
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.symlink_to(source)
+    logger.info("linked %s -> %s", dest, source)
+    return True
 
 
 def _resolve(path: Path) -> Path:
