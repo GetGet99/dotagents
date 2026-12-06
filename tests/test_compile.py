@@ -1,4 +1,4 @@
-"""Tests for dotagents.compile."""
+"""Tests for dotagents content, rendering, sync, and build."""
 
 from __future__ import annotations
 
@@ -6,101 +6,52 @@ from pathlib import Path
 
 import pytest
 
-import dotagents.compile as compile_mod
-from dotagents.compile import (
-    CompileConfig,
-    HarnessConfig,
-    Source,
-    TagSelector,
-    applies_to,
-    demote_headings,
+from dotagents.build import load_config, run, sync_single_rule
+from dotagents.content import (
     existing_sources,
     find_duplicate_names,
-    load_config,
     load_rules,
     load_skills,
-    normalize_globs,
-    normalize_tags,
     parse_rule,
     parse_skill,
     parse_skill_file,
-    prune_harness_artifacts,
-    render_agents_md,
-    run,
     scan_source_names,
-    skill_applies_to,
+)
+from dotagents.frontmatter import normalize_globs, normalize_tags
+from dotagents.model import CompileConfig, Rule, TagSelector, applies_to
+from dotagents.render import demote_headings, render_agents_md
+from dotagents.sync import (
+    prune_harness_artifacts,
     sync_mdc_rule_links,
-    sync_single_rule,
     sync_skill_links,
     write_if_changed,
 )
-
-
-def write_rule(directory: Path, name: str, frontmatter: str, body: str = "# T\n\nbody") -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{name}.mdc"
-    path.write_text(f"---\n{frontmatter}\n---\n\n{body}\n", encoding="utf-8")
-    return path
-
-
-def write_skill(
-    directory: Path,
-    name: str,
-    frontmatter: str,
-    body: str = "# Skill\n\ncontent",
-) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    skill_dir = directory / name
-    skill_dir.mkdir(exist_ok=True)
-    (skill_dir / "SKILL.md").write_text(f"---\n{frontmatter}\n---\n\n{body}\n", encoding="utf-8")
-    return skill_dir
-
-
-def make_source(root: Path) -> Source:
-    return Source(root)
-
-
-def make_harness(
-    tmp_path: Path,
-    name: str = "h",
-    *,
-    enabled: bool = True,
-    rule_style: str = "single",
-    rule_file_name: str = "AGENTS.md",
-    output_dir: Path | None = None,
-) -> HarnessConfig:
-    target = tmp_path / name
-    out = output_dir if output_dir is not None else tmp_path / "out"
-    return HarnessConfig(
-        name=name,
-        enabled=enabled,
-        target_dir=target,
-        rule_style=rule_style,  # type: ignore[arg-type]
-        rule_file_name=rule_file_name,
-        rules_dir=target / "rules" if rule_style == "mdc" else None,
-        rule_output=out / f"autogen-{name}.md" if rule_style == "single" else None,
-        skills_dir=target / "skills",
-    )
-
+from tests.support.content import (
+    make_harness,
+    make_source,
+    write_rule,
+    write_skill,
+    write_skill_file,
+)
 
 # --- frontmatter ------------------------------------------------------------
 
 
 def test_singular_platform_key_rejected(tmp_path: Path) -> None:
-    path = write_rule(tmp_path, "r", "platform:\n- cursor")
+    path = write_rule(tmp_path / "rules", "r", "platform:\n- cursor")
     with pytest.raises(ValueError, match="platforms"):
         parse_rule(path)
 
 
 def test_globs_string_vs_list_equal(tmp_path: Path) -> None:
-    a = write_rule(tmp_path, "a", 'globs: "*.tsx, src/**"')
-    b = write_rule(tmp_path, "b", 'globs:\n- "*.tsx"\n- src/**')
+    a = write_rule(tmp_path / "rules", "a", 'globs: "*.tsx, src/**"')
+    b = write_rule(tmp_path / "rules", "b", 'globs:\n- "*.tsx"\n- src/**')
     assert parse_rule(a).globs == ("*.tsx", "src/**")
     assert parse_rule(b).globs == ("*.tsx", "src/**")
 
 
 def test_globs_absent_is_empty(tmp_path: Path) -> None:
-    path = write_rule(tmp_path, "r", "alwaysApply: true")
+    path = write_rule(tmp_path / "rules", "r", "alwaysApply: true")
     assert parse_rule(path).globs == ()
 
 
@@ -110,7 +61,7 @@ def test_normalize_globs_invalid_type(tmp_path: Path) -> None:
 
 
 def test_platforms_empty_means_everywhere(tmp_path: Path) -> None:
-    path = write_rule(tmp_path, "r", "platforms: []")
+    path = write_rule(tmp_path / "rules", "r", "platforms: []")
     rule = parse_rule(path)
     assert rule.platforms is None
     assert applies_to(rule, "cursor")
@@ -118,30 +69,30 @@ def test_platforms_empty_means_everywhere(tmp_path: Path) -> None:
 
 
 def test_invalid_harness_name_rejected(tmp_path: Path) -> None:
-    path = write_rule(tmp_path, "r", 'platforms: ["bad name!"]')
+    path = write_rule(tmp_path / "rules", "r", 'platforms: ["bad name!"]')
     with pytest.raises(ValueError, match="invalid harness name"):
         parse_rule(path)
 
 
 def test_custom_harness_name_allowed(tmp_path: Path) -> None:
-    path = write_rule(tmp_path, "r", 'platforms: ["my-harness_2"]')
+    path = write_rule(tmp_path / "rules", "r", 'platforms: ["my-harness_2"]')
     assert parse_rule(path).platforms == ("my-harness_2",)
 
 
 def test_always_apply_must_be_bool(tmp_path: Path) -> None:
-    path = write_rule(tmp_path, "r", 'alwaysApply: "yes"')
+    path = write_rule(tmp_path / "rules", "r", 'alwaysApply: "yes"')
     with pytest.raises(ValueError, match="alwaysApply"):
         parse_rule(path)
 
 
 def test_rule_tags_parsed(tmp_path: Path) -> None:
-    path = write_rule(tmp_path, "r", "tags:\n- mr-diff\n- cli")
+    path = write_rule(tmp_path / "rules", "r", "tags:\n- mr-diff\n- cli")
     assert parse_rule(path).tags == ("mr-diff", "cli")
-    inline = write_rule(tmp_path, "i", "tags: [mr-diff]")
+    inline = write_rule(tmp_path / "rules", "i", "tags: [mr-diff]")
     assert parse_rule(inline).tags == ("mr-diff",)
-    empty = write_rule(tmp_path, "e", "tags: []")
+    empty = write_rule(tmp_path / "rules", "e", "tags: []")
     assert parse_rule(empty).tags == ()
-    untagged = write_rule(tmp_path, "u", "alwaysApply: true")
+    untagged = write_rule(tmp_path / "rules", "u", "alwaysApply: true")
     assert parse_rule(untagged).tags == ()
 
 
@@ -174,8 +125,8 @@ def make_rule(
     globs: tuple[str, ...] = (),
     description: str | None = "desc",
     body: str = "# Title\n\ncontent",
-) -> compile_mod.Rule:
-    return compile_mod.Rule(
+) -> Rule:
+    return Rule(
         slug=slug,
         source_path=tmp_path / f"{slug}.mdc",
         body=body,
@@ -280,9 +231,8 @@ def test_demote_headings() -> None:
 
 
 def test_sort_always_first(tmp_path: Path) -> None:
-    rules_dir = tmp_path / "rules"
-    write_rule(rules_dir, "z-ad", "alwaysApply: false\ndescription: d", "# Z\n")
-    write_rule(rules_dir, "a-always", "alwaysApply: true", "# A\n")
+    write_rule(tmp_path / "rules", "z-ad", "alwaysApply: false\ndescription: d", "# Z\n")
+    write_rule(tmp_path / "rules", "a-always", "alwaysApply: true", "# A\n")
     rules = load_rules([make_source(tmp_path)])
     assert [r.slug for r in rules] == ["a-always", "z-ad"]
 
@@ -422,7 +372,7 @@ def test_prune_harness_artifacts(tmp_path: Path) -> None:
     assert (harness.target_dir / harness.rule_file_name).is_symlink()
     assert (harness.skills_dir / "s").is_symlink()
 
-    pruned = prune_harness_artifacts(harness, [make_source(source)], harness.rule_output.parent)
+    pruned = prune_harness_artifacts(harness)
     assert pruned == 3
     assert not harness.rule_output.exists()
     assert not (harness.target_dir / harness.rule_file_name).exists()
@@ -505,8 +455,8 @@ def test_parse_skill_platforms(tmp_path: Path) -> None:
     skill = parse_skill(skill_dir)
     assert skill.name == "create-pet"
     assert skill.platforms == ("codex",)
-    assert skill_applies_to(skill, "codex")
-    assert not skill_applies_to(skill, "opencode")
+    assert applies_to(skill, "codex")
+    assert not applies_to(skill, "opencode")
 
 
 def test_parse_skill_universal_without_platforms(tmp_path: Path) -> None:
@@ -535,13 +485,6 @@ def test_parse_skill_name_mismatch_uses_dir(tmp_path: Path) -> None:
     assert parse_skill(skill_dir).name == "dir-name"
 
 
-def write_skill_file(directory: Path, name: str, frontmatter: str) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{name}.skill.md"
-    path.write_text(f"---\n{frontmatter}\n---\n\n# {name}\n\nbody\n", encoding="utf-8")
-    return path
-
-
 def test_parse_skill_file_uses_filename_as_name(tmp_path: Path) -> None:
     path = write_skill_file(tmp_path / "skills", "context-mr", "description: gather MR context")
     skill = parse_skill_file(path)
@@ -561,8 +504,8 @@ def test_parse_skill_file_platforms_and_tags(tmp_path: Path) -> None:
     skill = parse_skill_file(path)
     assert skill.platforms == ("codex",)
     assert skill.tags == ("mr-diff",)
-    assert skill_applies_to(skill, "codex")
-    assert not skill_applies_to(skill, "opencode")
+    assert applies_to(skill, "codex")
+    assert not applies_to(skill, "opencode")
 
 
 def test_parse_skill_file_requires_description(tmp_path: Path) -> None:
@@ -592,7 +535,7 @@ def test_parse_skill_file_rejects_bad_suffix(tmp_path: Path) -> None:
     skills_dir.mkdir()
     path = skills_dir / "bad.md"
     path.write_text("---\ndescription: d\n---\n\n# bad\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="skill.md"):
+    with pytest.raises(ValueError, match=r"skill\.md"):
         parse_skill_file(path)
 
 
@@ -642,7 +585,7 @@ def test_load_skills_discovers_nested_skills(tmp_path: Path) -> None:
     (skills_dir / "group" / "no-skill").mkdir()
     skills = load_skills([make_source(tmp_path)])
     assert [s.name for s in skills] == ["top", "nested", "deep"]
-    assert {s.source_dir.name for s in skills} == {"top", "nested", "deep"}
+    assert {s.source.name for s in skills} == {"top", "nested", "deep"}
 
 
 def test_scan_source_names_includes_nested_skills(tmp_path: Path) -> None:
@@ -710,6 +653,57 @@ def test_sync_skill_links_prunes_and_keeps_regular_dirs(tmp_path: Path) -> None:
     assert kept == 0
 
 
+def test_sync_skill_links_prunes_foreign_symlink_but_not_regular_files(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    write_skill(source / "skills", "uni", "name: uni\ndescription: d")
+    skills = load_skills([make_source(source)])
+
+    user_file = tmp_path / "user-file.txt"
+    user_file.write_text("mine", encoding="utf-8")
+    target = tmp_path / "target"
+    target.mkdir()
+    foreign = target / "my-own"
+    foreign.symlink_to(user_file)
+    regular = target / "user-file"
+    regular.write_text("keep", encoding="utf-8")
+
+    _, _, pruned = sync_skill_links(skills, target, harness_name="h")
+    assert not foreign.exists()
+    assert regular.read_text(encoding="utf-8") == "keep"
+    assert pruned == 1
+
+
+def test_sync_links_prune_when_nothing_is_expected(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    stale = target / "stale"
+    stale.symlink_to(tmp_path / "missing")
+    regular = target / "user-file"
+    regular.write_text("keep", encoding="utf-8")
+
+    created, kept, pruned = sync_skill_links([], target, harness_name="h")
+    assert (created, kept, pruned) == (0, 0, 1)
+    assert not stale.exists()
+    assert regular.read_text(encoding="utf-8") == "keep"
+
+
+def test_sync_mdc_links_prunes_foreign_symlink(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    target = write_rule(source / "rules", "keep", "alwaysApply: true")
+    rule = parse_rule(target)
+    harness = make_harness(tmp_path, rule_style="mdc")
+    assert harness.rules_dir is not None
+    harness.rules_dir.mkdir(parents=True)
+    user_file = tmp_path / "user-file.txt"
+    user_file.write_text("mine", encoding="utf-8")
+    foreign = harness.rules_dir / "my-own"
+    foreign.symlink_to(user_file)
+
+    sync_mdc_rule_links([rule], harness)
+    assert not foreign.exists()
+    assert (harness.rules_dir / "keep.mdc").is_symlink()
+
+
 def test_run_materializes_file_skills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     source = tmp_path / "source"
@@ -729,6 +723,33 @@ def test_run_materializes_file_skills(tmp_path: Path, monkeypatch: pytest.Monkey
     assert link.is_symlink()
     assert link.resolve() == materialized.parent.resolve()
     assert "a skill" in materialized.read_text(encoding="utf-8")
+
+
+def test_run_prunes_stale_materialized_file_skill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    source = tmp_path / "source"
+    write_rule(source / "rules", "r", "alwaysApply: true")
+    write_skill(source / "skills", "keep", "name: keep\ndescription: d")
+    removed = write_skill_file(source / "skills", "remove", "description: a skill")
+    harness_ = make_harness(tmp_path)
+    output_dir = tmp_path / "out"
+    config = CompileConfig(
+        sources=(make_source(source),),
+        harnesses=(harness_,),
+        output_dir=output_dir,
+    )
+    assert run(config) == 0
+    cached = output_dir / "skills" / "remove"
+    assert (cached / "SKILL.md").is_file()
+    assert (harness_.skills_dir / "remove").is_symlink()
+
+    removed.unlink()
+    assert run(config) == 0
+    assert not cached.exists()
+    assert not (harness_.skills_dir / "remove").exists()
+    assert (harness_.skills_dir / "keep").is_symlink()
 
 
 def test_run_materializes_explicit_name_skill_via_symlink(

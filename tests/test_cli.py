@@ -8,12 +8,11 @@ import pytest
 
 from dotagents import config, harness
 from dotagents.cli import build_parser, main
+from tests.support.content import write_rule
 
 
 def make_source(root: Path) -> Path:
-    rules = root / "rules"
-    rules.mkdir(parents=True)
-    (rules / "r.mdc").write_text("---\nalwaysApply: true\n---\n\n# R\n", encoding="utf-8")
+    write_rule(root / "rules", "r", "alwaysApply: true", "# R\n")
     return root
 
 

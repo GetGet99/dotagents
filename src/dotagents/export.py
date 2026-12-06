@@ -1,9 +1,9 @@
 """Portable export of rules and skills.
 
-Unlike :mod:`dotagents.compile`, which installs symlinks for the current
-machine, this module copies regular files into a self-contained tree that can
-be moved to a machine without dotagents. It also generates ``import.sh`` to
-install the snapshot on the destination machine.
+Unlike :mod:`dotagents.build`, which installs symlinks for the current machine,
+this module copies regular files into a self-contained tree that can be moved
+to a machine without dotagents. It also generates ``import.sh`` to install the
+snapshot on the destination machine.
 """
 
 from __future__ import annotations
@@ -18,31 +18,24 @@ from collections.abc import Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from dotagents import compile as compile_mod
 from dotagents import config as config_mod
+from dotagents import content as content_mod
 from dotagents import harness as harness_mod
+from dotagents import model as model_mod
+from dotagents import render as render_mod
+from dotagents.errors import ExportError
 
 MANIFEST_NAME = ".dotagents-export.json"
 IMPORT_SCRIPT_NAME = "import.sh"
 README_NAME = "README.md"
 MANIFEST_VERSION = 1
 
-logger = logging.getLogger("export")
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
 # Data model
 # ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class ExportHarness:
-    """A harness selected for export."""
-
-    name: str
-    rule_style: harness_mod.RuleStyle
-    rule_file_name: str
-    target_dir: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +51,7 @@ class ExportFile:
         if self.data is not None:
             return self.data
         if self.source is None:
-            raise ValueError(f"export file {self.path!r} has no content")
+            raise ExportError(f"export file {self.path!r} has no content")
         return self.source.read_bytes()
 
 
@@ -68,7 +61,7 @@ class ExportPlan:
 
     files: dict[str, ExportFile]
     dirs: set[str]
-    harnesses: tuple[ExportHarness, ...]
+    harnesses: tuple[harness_mod.HarnessSpec, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,23 +77,20 @@ class Manifest:
 
 
 def build_export_plan(
-    sources: Sequence[compile_mod.Source],
-    harnesses: Sequence[ExportHarness],
+    sources: Sequence[Path],
+    harnesses: Sequence[harness_mod.HarnessSpec],
     *,
     include_skills: bool,
-    tag_selector: compile_mod.TagSelector = compile_mod.TagSelector(),
+    include_tags: Sequence[str] | None = None,
+    exclude_tags: Sequence[str] | None = None,
 ) -> ExportPlan:
-    """Build a deterministic export plan from *sources* and *harnesses*."""
-    existing = compile_mod.existing_sources(sources)
-    loaded_rules = compile_mod.load_rules(existing)
-    loaded_skills = compile_mod.load_skills(existing) if include_skills else []
-    rules = [rule for rule in loaded_rules if tag_selector.select(rule.tags)]
-    skills = [skill for skill in loaded_skills if tag_selector.select(skill.tags)]
-    if tag_selector.include or tag_selector.exclude:
-        if loaded_rules and not rules:
-            logger.warning("tag selection excluded all rules")
-        if loaded_skills and not skills:
-            logger.warning("tag selection excluded all skills")
+    """Build a deterministic export plan from source paths and harnesses."""
+    tag_selector = model_mod.make_tag_selector(include_tags, exclude_tags)
+    rules, skills = content_mod.load_selected_content(
+        [model_mod.Source(path) for path in sources],
+        include_skills=include_skills,
+        tag_selector=tag_selector,
+    )
     logger.info(
         "exporting %d rule(s), %d skill(s) to %d harness(es)",
         len(rules),
@@ -109,12 +99,11 @@ def build_export_plan(
     )
 
     files: dict[str, ExportFile] = {}
-    dirs: set[str] = set()
+    explicit_dirs: set[str] = {harness.name for harness in harnesses}
     for harness in harnesses:
-        dirs.add(harness.name)
-        _plan_rules(harness, rules, files, dirs)
+        _plan_rules(harness, rules, files)
         if include_skills:
-            _plan_skills(harness, skills, files, dirs)
+            _plan_skills(harness, skills, files, explicit_dirs)
 
     _add_file(
         files,
@@ -132,6 +121,7 @@ def build_export_plan(
         ),
     )
 
+    dirs = _with_ancestors(explicit_dirs)
     for rel in files:
         parent = PurePosixPath(rel).parent
         while str(parent) not in {"", "."}:
@@ -141,48 +131,53 @@ def build_export_plan(
     return ExportPlan(files=dict(sorted(files.items())), dirs=dirs, harnesses=tuple(harnesses))
 
 
+def _with_ancestors(rels: set[str]) -> set[str]:
+    """Return *rels* plus all their parent directories."""
+    dirs: set[str] = set()
+    for rel in rels:
+        path = PurePosixPath(rel)
+        while str(path) not in {"", "."}:
+            dirs.add(str(path))
+            path = path.parent
+    return dirs
+
+
 def _plan_rules(
-    harness: ExportHarness,
-    rules: Sequence[compile_mod.Rule],
+    harness: harness_mod.HarnessSpec,
+    rules: Sequence[model_mod.Rule],
     files: dict[str, ExportFile],
-    dirs: set[str],
 ) -> None:
     if harness.rule_style == "mdc":
-        applicable = [rule for rule in rules if compile_mod.applies_to(rule, harness.name)]
-        if not applicable:
-            return
-        dirs.add(f"{harness.name}/rules")
+        applicable = [rule for rule in rules if model_mod.applies_to(rule, harness.name)]
         for rule in applicable:
             rel = f"{harness.name}/rules/{rule.slug}.mdc"
             mode = _file_mode(rule.source_path)
             _add_file(files, ExportFile(path=rel, source=rule.source_path, mode=mode))
         return
 
-    content = compile_mod.render_agents_md(rules, harness.name, inline_all=True)
+    content = render_mod.render_agents_md(rules, harness.name, inline_all=True)
     rel = f"{harness.name}/{harness.rule_file_name}"
     _add_file(files, ExportFile(path=rel, data=content.encode("utf-8")))
 
 
 def _plan_skills(
-    harness: ExportHarness,
-    skills: Sequence[compile_mod.Skill],
+    harness: harness_mod.HarnessSpec,
+    skills: Sequence[model_mod.Skill],
     files: dict[str, ExportFile],
-    dirs: set[str],
+    explicit_dirs: set[str],
 ) -> None:
-    selected = [skill for skill in skills if compile_mod.skill_applies_to(skill, harness.name)]
+    selected = [skill for skill in skills if model_mod.applies_to(skill, harness.name)]
     for skill in selected:
-        if skill.source_dir is not None:
-            _copy_tree(skill.source_dir, f"{harness.name}/skills/{skill.name}", files, dirs)
+        source = skill.source
+        rel_root = f"{harness.name}/skills/{skill.name}"
+        if source.is_dir():
+            _copy_tree(source, rel_root, files, explicit_dirs)
         else:
-            if skill.source_file is None:
-                raise ValueError(f"skill {skill.name!r} has no source")
-            rel_root = f"{harness.name}/skills/{skill.name}"
-            dirs.add(rel_root)
             _add_file(
                 files,
                 ExportFile(
-                    path=f"{rel_root}/{compile_mod.SKILL_FILENAME}",
-                    source=skill.source_file,
+                    path=f"{rel_root}/{content_mod.SKILL_FILENAME}",
+                    source=source,
                 ),
             )
 
@@ -191,43 +186,44 @@ def _copy_tree(
     source_dir: Path,
     rel_root: str,
     files: dict[str, ExportFile],
-    dirs: set[str],
+    empty_dirs: set[str],
 ) -> None:
-    dirs.add(rel_root)
-    _walk_tree(source_dir, rel_root, files, dirs, set())
+    _walk_tree(source_dir, rel_root, files, empty_dirs, set())
 
 
 def _walk_tree(
     directory: Path,
     rel_dir: str,
     files: dict[str, ExportFile],
-    dirs: set[str],
+    empty_dirs: set[str],
     stack: set[tuple[int, int]],
 ) -> None:
     try:
         directory_stat = directory.stat()
     except OSError as exc:
-        raise ValueError(f"cannot read skill directory {directory}: {exc}") from exc
+        raise ExportError(f"cannot read skill directory {directory}: {exc}") from exc
 
     key = (directory_stat.st_dev, directory_stat.st_ino)
     if key in stack:
-        raise ValueError(f"directory cycle while exporting skill: {directory}")
+        raise ExportError(f"directory cycle while exporting skill: {directory}")
     stack.add(key)
     try:
-        for entry in sorted(directory.iterdir(), key=lambda path: path.name):
+        entries = sorted(directory.iterdir(), key=lambda path: path.name)
+        if not entries:
+            empty_dirs.add(rel_dir)
+        for entry in entries:
             try:
                 entry_stat = entry.stat()
             except FileNotFoundError as exc:
                 if entry.is_symlink():
-                    raise ValueError(f"broken symlink in skill tree: {entry}") from exc
+                    raise ExportError(f"broken symlink in skill tree: {entry}") from exc
                 raise
             except OSError as exc:
-                raise ValueError(f"cannot read {entry}: {exc}") from exc
+                raise ExportError(f"cannot read {entry}: {exc}") from exc
 
             rel = f"{rel_dir}/{entry.name}"
             if stat.S_ISDIR(entry_stat.st_mode):
-                dirs.add(rel)
-                _walk_tree(entry, rel, files, dirs, stack)
+                _walk_tree(entry, rel, files, empty_dirs, stack)
             elif stat.S_ISREG(entry_stat.st_mode):
                 _add_file(
                     files,
@@ -238,14 +234,14 @@ def _walk_tree(
                     ),
                 )
             else:
-                raise ValueError(f"unsupported file type in skill tree: {entry}")
+                raise ExportError(f"unsupported file type in skill tree: {entry}")
     finally:
         stack.remove(key)
 
 
 def _add_file(files: dict[str, ExportFile], export_file: ExportFile) -> None:
     if export_file.path in files:
-        raise ValueError(f"duplicate export path: {export_file.path}")
+        raise ExportError(f"duplicate export path: {export_file.path}")
     files[export_file.path] = export_file
 
 
@@ -261,7 +257,7 @@ def _file_mode(path: Path) -> int:
 # ---------------------------------------------------------------------------
 
 
-def render_import_script(harnesses: Sequence[ExportHarness]) -> str:
+def render_import_script(harnesses: Sequence[harness_mod.HarnessSpec]) -> str:
     """Render a standalone POSIX shell script that installs this export."""
     lines: list[str] = [
         "#!/bin/sh",
@@ -311,7 +307,7 @@ def render_import_script(harnesses: Sequence[ExportHarness]) -> str:
     return "\n".join(lines)
 
 
-def _import_block(harness: ExportHarness) -> list[str]:
+def _import_block(harness: harness_mod.HarnessSpec) -> list[str]:
     lines: list[str] = [
         f"# {harness.name} ({harness.rule_style})",
         f"target={_target_expr(harness)}",
@@ -346,7 +342,7 @@ def _import_block(harness: ExportHarness) -> list[str]:
     return lines
 
 
-def render_export_readme(harnesses: Sequence[ExportHarness]) -> str:
+def render_export_readme(harnesses: Sequence[harness_mod.HarnessSpec]) -> str:
     """Render a short README describing the snapshot and import step."""
     lines = [
         "# dotagents export",
@@ -391,7 +387,7 @@ def _display_target(target: Path | None) -> str:
     return f"~/{rel.as_posix()}"
 
 
-def _target_expr(harness: ExportHarness) -> str:
+def _target_expr(harness: harness_mod.HarnessSpec) -> str:
     target = harness.target_dir
     if target is None:
         return '"$HOME"'
@@ -439,8 +435,10 @@ def run_export(
 ) -> int:
     """Write, check, or dry-run an export plan. Returns a process exit code."""
     if check and dry_run:
-        raise ValueError("--check and --dry-run cannot be combined")
+        raise ExportError("--check and --dry-run cannot be combined")
     dest = dest.expanduser()
+    if dest.is_symlink():
+        raise ExportError(f"export destination must not be a symlink: {dest}")
     manifest_path = dest / MANIFEST_NAME
     old = _read_manifest(manifest_path)
     if check:
@@ -450,61 +448,80 @@ def run_export(
 
 
 def _check(plan: ExportPlan, dest: Path, old: Manifest | None) -> int:
-    problems: list[str] = []
     if not dest.is_dir():
-        problems.append(f"destination does not exist: {dest}")
+        problems = [f"destination does not exist: {dest}"]
     else:
-        if old is None:
-            problems.append(f"missing export manifest: {dest / MANIFEST_NAME}")
-        elif old.raw != _manifest_bytes(plan):
-            problems.append("export manifest is out of date")
-
-        for rel in sorted(plan.dirs):
-            target = _dest_path(dest, rel)
-            try:
-                _ensure_no_symlink_components(dest, _path_parts(rel))
-            except ValueError as exc:
-                problems.append(str(exc))
-                continue
-            if target.is_symlink() or not target.is_dir():
-                problems.append(f"missing or invalid directory: {rel}")
-
-        for rel, export_file in sorted(plan.files.items()):
-            target = _dest_path(dest, rel)
-            try:
-                _ensure_no_symlink_components(dest, _path_parts(rel)[:-1])
-            except ValueError as exc:
-                problems.append(str(exc))
-                continue
-            if target.is_symlink() or not target.is_file():
-                problems.append(f"missing or invalid file: {rel}")
-                continue
-            if target.read_bytes() != export_file.read_bytes():
-                problems.append(f"changed file: {rel}")
-                continue
-            actual_mode = stat.S_IMODE(target.stat().st_mode)
-            if actual_mode != export_file.mode:
-                problems.append(f"changed mode: {rel} ({actual_mode:o} != {export_file.mode:o})")
-
+        problems = _check_manifest(plan, dest, old)
+        problems += _check_planned_dirs(plan, dest)
+        problems += _check_planned_files(plan, dest)
         if old is not None:
-            for rel in sorted(old.files - set(plan.files)):
-                if _exists_including_symlink(_dest_path(dest, rel)):
-                    problems.append(f"stale managed file: {rel}")
-            for rel in sorted(old.dirs - plan.dirs, key=_deepest_first):
-                target = _dest_path(dest, rel)
-                if target.is_symlink():
-                    problems.append(f"stale managed directory is a symlink: {rel}")
-                elif target.is_dir():
-                    if not any(target.iterdir()):
-                        problems.append(f"stale managed directory: {rel}")
-                elif target.exists():
-                    problems.append(f"stale managed path is not a directory: {rel}")
+            problems += _check_stale(plan, dest, old)
 
     if problems:
         for problem in problems:
             logger.error("check: %s", problem)
         return 1
     return 0
+
+
+def _check_manifest(plan: ExportPlan, dest: Path, old: Manifest | None) -> list[str]:
+    if old is None:
+        return [f"missing export manifest: {dest / MANIFEST_NAME}"]
+    if old.raw != _manifest_bytes(plan):
+        return ["export manifest is out of date"]
+    return []
+
+
+def _check_planned_dirs(plan: ExportPlan, dest: Path) -> list[str]:
+    problems: list[str] = []
+    for rel in sorted(plan.dirs):
+        target = _dest_path(dest, rel)
+        try:
+            _ensure_no_symlink_components(dest, _path_parts(rel))
+        except ExportError as exc:
+            problems.append(str(exc))
+            continue
+        if target.is_symlink() or not target.is_dir():
+            problems.append(f"missing or invalid directory: {rel}")
+    return problems
+
+
+def _check_planned_files(plan: ExportPlan, dest: Path) -> list[str]:
+    problems: list[str] = []
+    for rel, export_file in sorted(plan.files.items()):
+        target = _dest_path(dest, rel)
+        try:
+            _ensure_no_symlink_components(dest, _path_parts(rel)[:-1])
+        except ExportError as exc:
+            problems.append(str(exc))
+            continue
+        if target.is_symlink() or not target.is_file():
+            problems.append(f"missing or invalid file: {rel}")
+            continue
+        if target.read_bytes() != export_file.read_bytes():
+            problems.append(f"changed file: {rel}")
+            continue
+        actual_mode = stat.S_IMODE(target.stat().st_mode)
+        if actual_mode != export_file.mode:
+            problems.append(f"changed mode: {rel} ({actual_mode:o} != {export_file.mode:o})")
+    return problems
+
+
+def _check_stale(plan: ExportPlan, dest: Path, old: Manifest) -> list[str]:
+    problems = [
+        f"stale managed file: {rel}"
+        for rel in sorted(old.files - set(plan.files))
+        if _exists_including_symlink(_dest_path(dest, rel))
+    ]
+    for rel in sorted(old.dirs - plan.dirs, key=_deepest_first):
+        target = _dest_path(dest, rel)
+        if target.is_symlink():
+            problems.append(f"stale managed directory is a symlink: {rel}")
+        elif target.is_dir() and not any(target.iterdir()):
+            problems.append(f"stale managed directory: {rel}")
+        elif target.exists() and not target.is_dir():
+            problems.append(f"stale managed path is not a directory: {rel}")
+    return problems
 
 
 def _apply(
@@ -516,9 +533,9 @@ def _apply(
     dry_run: bool,
 ) -> None:
     if dest.exists() and not dest.is_dir():
-        raise ValueError(f"destination is not a directory: {dest}")
+        raise ExportError(f"destination is not a directory: {dest}")
     if dest.is_dir() and old is None and not force and any(dest.iterdir()):
-        raise ValueError(
+        raise ExportError(
             f"destination is not empty and has no export manifest: {dest} (use --force)"
         )
 
@@ -550,10 +567,10 @@ def _ensure_dir(dest: Path, rel: str, *, dry_run: bool) -> None:
     for part in _path_parts(rel):
         current = current / part
         if current.is_symlink():
-            raise ValueError(f"refusing to traverse symlink in export destination: {current}")
+            raise ExportError(f"refusing to traverse symlink in export destination: {current}")
         if current.exists():
             if not current.is_dir():
-                raise ValueError(f"destination path is not a directory: {current}")
+                raise ExportError(f"destination path is not a directory: {current}")
             continue
         if dry_run:
             logger.info("would create directory %s", current)
@@ -583,7 +600,7 @@ def _write_export_file(
 
     if target.exists():
         if not target.is_file():
-            raise ValueError(f"destination path is not a regular file: {target}")
+            raise ExportError(f"destination path is not a regular file: {target}")
         actual_mode = stat.S_IMODE(target.stat().st_mode)
         if target.read_bytes() == data and actual_mode == export_file.mode:
             logger.debug("unchanged %s", target)
@@ -627,7 +644,7 @@ def _prune_files(dest: Path, stale: Set[str], *, dry_run: bool) -> None:
                 target.unlink()
                 logger.info("removed %s", target)
         elif target.exists():
-            raise ValueError(f"stale managed path is not a regular file: {target}")
+            raise ExportError(f"stale managed path is not a regular file: {target}")
 
 
 def _prune_dirs(dest: Path, stale: Set[str], *, dry_run: bool) -> None:
@@ -635,11 +652,11 @@ def _prune_dirs(dest: Path, stale: Set[str], *, dry_run: bool) -> None:
         _ensure_no_symlink_components(dest, _path_parts(rel)[:-1])
         target = _dest_path(dest, rel)
         if target.is_symlink():
-            raise ValueError(f"stale managed directory is a symlink: {target}")
+            raise ExportError(f"stale managed directory is a symlink: {target}")
         if not target.exists():
             continue
         if not target.is_dir():
-            raise ValueError(f"stale managed path is not a directory: {target}")
+            raise ExportError(f"stale managed path is not a directory: {target}")
         if any(target.iterdir()):
             logger.debug("leaving non-empty stale directory %s", target)
             continue
@@ -668,41 +685,83 @@ def _read_manifest(path: Path) -> Manifest | None:
     if not path.exists():
         return None
     if path.is_symlink() or not path.is_file():
-        raise ValueError(f"export manifest is not a regular file: {path}")
+        raise ExportError(f"export manifest is not a regular file: {path}")
     raw = path.read_bytes()
+    files, dirs = _parse_manifest(path, raw)
+    return Manifest(files=files, dirs=dirs, raw=raw)
+
+
+def _parse_manifest(path: Path, raw: bytes) -> tuple[frozenset[str], frozenset[str]]:
+    data = _load_manifest_json(path, raw)
+    files = _manifest_entries(path, data.get("files"), "files", "file")
+    dirs = _manifest_entries(path, data.get("dirs"), "dirs", "directory")
+    if files & dirs:
+        overlap = sorted(files & dirs)[0]
+        raise ExportError(f"invalid export manifest {path}: {overlap!r} is both file and directory")
+    _validate_manifest_paths(path, files, dirs)
+    return files, dirs
+
+
+def _load_manifest_json(path: Path, raw: bytes) -> dict[str, object]:
     try:
         data: object = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise ValueError(f"invalid export manifest {path}: {exc}") from exc
+        raise ExportError(f"invalid export manifest {path}: {exc}") from exc
     if not isinstance(data, dict):
-        raise ValueError(f"invalid export manifest {path}: top level must be an object")
+        raise ExportError(f"invalid export manifest {path}: top level must be an object")
     if data.get("version") != MANIFEST_VERSION:
-        raise ValueError(f"invalid export manifest {path}: version must be {MANIFEST_VERSION}")
-    files_raw: object = data.get("files")
-    dirs_raw: object = data.get("dirs")
-    if not isinstance(files_raw, list) or not all(isinstance(item, str) for item in files_raw):
-        raise ValueError(f"invalid export manifest {path}: 'files' must be a list of strings")
-    if not isinstance(dirs_raw, list) or not all(isinstance(item, str) for item in dirs_raw):
-        raise ValueError(f"invalid export manifest {path}: 'dirs' must be a list of strings")
+        raise ExportError(f"invalid export manifest {path}: version must be {MANIFEST_VERSION}")
+    return data
 
-    files = frozenset(files_raw)
-    dirs = frozenset(dirs_raw)
+
+def _manifest_entries(
+    path: Path,
+    raw: object,
+    key: str,
+    label: str,
+) -> frozenset[str]:
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ExportError(f"invalid export manifest {path}: '{key}' must be a list of strings")
+    if len(set(raw)) != len(raw):
+        raise ExportError(f"invalid export manifest {path}: duplicate {label} entries")
+    return frozenset(raw)
+
+
+def _validate_manifest_paths(
+    path: Path,
+    files: frozenset[str],
+    dirs: frozenset[str],
+) -> None:
     for rel in files | dirs:
         _path_parts(rel)
         if rel == MANIFEST_NAME:
-            raise ValueError(f"invalid export manifest {path}: manifest lists itself")
-    return Manifest(files=files, dirs=dirs, raw=raw)
+            raise ExportError(f"invalid export manifest {path}: manifest lists itself")
+    _validate_file_ancestors(path, files, dirs)
+
+
+def _validate_file_ancestors(path: Path, files: frozenset[str], dirs: frozenset[str]) -> None:
+    entries = files | dirs
+    for file_rel in files:
+        file_parts = _path_parts(file_rel)
+        for other in entries:
+            if other == file_rel:
+                continue
+            other_parts = _path_parts(other)
+            if len(other_parts) > len(file_parts) and other_parts[: len(file_parts)] == file_parts:
+                raise ExportError(
+                    f"invalid export manifest {path}: {file_rel!r} is both a file and a parent path"
+                )
 
 
 def _path_parts(rel: str) -> tuple[str, ...]:
     if not rel or "\x00" in rel or "\\" in rel:
-        raise ValueError(f"invalid export path: {rel!r}")
+        raise ExportError(f"invalid export path: {rel!r}")
     path = PurePosixPath(rel)
     parts = path.parts
     if path.is_absolute() or not parts:
-        raise ValueError(f"invalid export path: {rel!r}")
+        raise ExportError(f"invalid export path: {rel!r}")
     if any(part in {"", ".", ".."} for part in parts):
-        raise ValueError(f"invalid export path: {rel!r}")
+        raise ExportError(f"invalid export path: {rel!r}")
     return parts
 
 
@@ -715,7 +774,7 @@ def _ensure_no_symlink_components(dest: Path, parts: Sequence[str]) -> None:
     for part in parts:
         current = current / part
         if current.is_symlink():
-            raise ValueError(f"refusing to traverse symlink in export destination: {current}")
+            raise ExportError(f"refusing to traverse symlink in export destination: {current}")
 
 
 def _exists_including_symlink(path: Path) -> bool:

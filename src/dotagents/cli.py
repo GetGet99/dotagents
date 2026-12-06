@@ -7,29 +7,72 @@ import logging
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
-from dotagents import compile as compile_mod
+from dotagents import build as build_mod
 from dotagents import completion as completion_mod
 from dotagents import config as config_mod
 from dotagents import export as export_mod
 from dotagents import harness as harness_mod
+from dotagents.errors import ConfigError, DotagentsError
 
-logger = logging.getLogger("dotagents")
+logger = logging.getLogger(__name__)
 
 
 class SplitAppendAction(argparse.Action):
     """Append values, also splitting each occurrence on commas."""
 
-    def __call__(self, parser, namespace, values, option_string=None):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: str | Sequence[Any] | None,
+        option_string: str | None = None,
+    ) -> None:
+        _ = parser, option_string
+        if values is None:
+            return
         items = getattr(namespace, self.dest, None)
         if items is None:
             items = []
-        for part in values.split(","):
+        for part in str(values).split(","):
             part = part.strip()
             if part:
                 items.append(part)
         setattr(namespace, self.dest, items)
+
+
+def add_content_options(
+    parser: argparse.ArgumentParser,
+    *,
+    no_skills_help: str,
+) -> None:
+    """Add the source and tag-selection options shared by build and export."""
+    parser.add_argument(
+        "--source",
+        type=Path,
+        action="append",
+        default=None,
+        help="use this source for this run instead of the registered sources (repeatable)",
+    )
+    parser.add_argument("--no-skills", action="store_true", help=no_skills_help)
+    parser.add_argument(
+        "--include-tags",
+        action=SplitAppendAction,
+        default=None,
+        metavar="TAG",
+        help=(
+            "only include content tagged with this tag (repeatable, comma-separated); "
+            "untagged content is excluded"
+        ),
+    )
+    parser.add_argument(
+        "--exclude-tags",
+        action=SplitAppendAction,
+        default=None,
+        metavar="TAG",
+        help="exclude content tagged with this tag (repeatable, comma-separated)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -86,12 +129,9 @@ def build_parser() -> argparse.ArgumentParser:
     remove_harness.add_argument("name", help="harness name")
 
     build = subparsers.add_parser("build", help="generate rule files and symlinks")
-    build.add_argument(
-        "--source",
-        type=Path,
-        action="append",
-        default=None,
-        help="use this source for this run instead of the registered sources (repeatable)",
+    add_content_options(
+        build,
+        no_skills_help="skip skills symlink management",
     )
     build.add_argument(
         "--output-dir",
@@ -99,21 +139,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="generated-rule cache (default: config/dotagents/build); "
         "use 'dotagents export DIR' for portable output",
-    )
-    build.add_argument("--no-skills", action="store_true", help="skip skills symlink management")
-    build.add_argument(
-        "--include-tags",
-        action=SplitAppendAction,
-        default=None,
-        metavar="TAG",
-        help="only include content tagged with this tag (repeatable, comma-separated); untagged content is excluded",
-    )
-    build.add_argument(
-        "--exclude-tags",
-        action=SplitAppendAction,
-        default=None,
-        metavar="TAG",
-        help="exclude content tagged with this tag (repeatable, comma-separated)",
     )
     build.add_argument(
         "--check",
@@ -150,27 +175,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="export every configured harness, including disabled ones",
     )
-    export.add_argument(
-        "--source",
-        type=Path,
-        action="append",
-        default=None,
-        help="use this source for this run instead of the registered sources (repeatable)",
-    )
-    export.add_argument("--no-skills", action="store_true", help="export rules only")
-    export.add_argument(
-        "--include-tags",
-        action=SplitAppendAction,
-        default=None,
-        metavar="TAG",
-        help="only include content tagged with this tag (repeatable, comma-separated); untagged content is excluded",
-    )
-    export.add_argument(
-        "--exclude-tags",
-        action=SplitAppendAction,
-        default=None,
-        metavar="TAG",
-        help="exclude content tagged with this tag (repeatable, comma-separated)",
+    add_content_options(
+        export,
+        no_skills_help="export rules only",
     )
     mode = export.add_mutually_exclusive_group()
     mode.add_argument(
@@ -252,8 +259,7 @@ def _cmd_source_add(args: argparse.Namespace, config_dir: Path) -> int:
     source = config_mod.add_source(config_dir, args.path)
     if not (source / "rules").is_dir() and not (source / "skills").is_dir():
         logger.warning("source has neither rules/ nor skills/: %s", source)
-    sources = [compile_mod.Source(path) for path in config_mod.read_sources(config_dir)]
-    for report in compile_mod.find_duplicate_names(sources):
+    for report in build_mod.duplicate_source_names(config_mod.read_sources(config_dir)):
         logger.warning(report)
     logger.info("added source %s", source)
     return 0
@@ -271,12 +277,10 @@ def _cmd_source_list(args: argparse.Namespace, config_dir: Path) -> int:
     if not paths:
         print("No sources registered. Run 'dotagents source add <path>'.")
         return 0
-    sources = [compile_mod.Source(path) for path in paths]
-    for source in sources:
-        status = "ok" if source.path.is_dir() else "missing"
-        rules, skills = compile_mod.scan_source_names(source)
-        print(f"{source.path} ({status}, {len(rules)} rule(s), {len(skills)} skill(s))")
-    duplicates = compile_mod.find_duplicate_names(sources)
+    for path, exists, rules, skills in build_mod.source_inventory(paths):
+        status = "ok" if exists else "missing"
+        print(f"{path} ({status}, {len(rules)} rule(s), {len(skills)} skill(s))")
+    duplicates = build_mod.duplicate_source_names(paths)
     if duplicates:
         print()
         print("Duplicates:")
@@ -367,9 +371,7 @@ def _cmd_harness_add(args: argparse.Namespace, config_dir: Path) -> int:
 
 def _cmd_harness_remove(args: argparse.Namespace, config_dir: Path) -> int:
     if args.name in harness_mod.BUILTIN_HARNESSES:
-        raise config_mod.ConfigError(
-            f"{args.name!r} is a built-in harness; disable it instead of removing it"
-        )
+        raise ConfigError(f"{args.name!r} is a built-in harness; disable it instead of removing it")
     _prune_harness(args.name, config_dir)
     harness_mod.remove_harness(config_dir, args.name)
     logger.info("removed harness %s", args.name)
@@ -377,29 +379,27 @@ def _cmd_harness_remove(args: argparse.Namespace, config_dir: Path) -> int:
 
 
 def _prune_harness(name: str, config_dir: Path) -> None:
-    cwd = Path.cwd()
     spec = harness_mod.read_harnesses(config_dir).get(name)
     if spec is None:
         return
-    output_dir = compile_mod.resolve_output_dir(config_dir, cwd=cwd)
-    harness = compile_mod.resolve_harness(spec, output_dir)
-    sources = config_mod.read_sources(config_dir)
-    if not sources and ((cwd / "rules").is_dir() or (cwd / "skills").is_dir()):
-        sources = [cwd]
-    existing = [compile_mod.Source(path) for path in sources if path.is_dir()]
-    compile_mod.prune_harness_artifacts(harness, existing, output_dir)
+    build_mod.prune_harness(spec, config_dir=config_dir, cwd=Path.cwd())
 
 
-def _resolve_sources(args: argparse.Namespace, config_dir: Path, cwd: Path) -> list[Path]:
-    if args.source:
-        return [config_mod.resolve_path(path, cwd) for path in args.source]
+def resolve_sources(
+    config_dir: Path,
+    cwd: Path,
+    cli_sources: Sequence[Path] | None = None,
+) -> list[Path]:
+    """Resolve CLI sources, registered sources, or the cwd fallback."""
+    if cli_sources:
+        return [config_mod.safe_resolve(config_mod.resolve_path(path, cwd)) for path in cli_sources]
     sources = config_mod.read_sources(config_dir)
     if sources:
         return sources
     if (cwd / "rules").is_dir() or (cwd / "skills").is_dir():
         logger.info("no sources registered; using current directory: %s", cwd)
-        return [cwd]
-    raise config_mod.ConfigError("no sources registered; run 'dotagents source add <path>'")
+        return [config_mod.safe_resolve(cwd)]
+    raise ConfigError("no sources registered; run 'dotagents source add <path>'")
 
 
 def _select_harnesses(
@@ -411,34 +411,34 @@ def _select_harnesses(
     if names:
         unknown = sorted(set(names) - set(specs))
         if unknown:
-            raise config_mod.ConfigError(f"unknown harness(es): {', '.join(unknown)}")
+            raise ConfigError(f"unknown harness(es): {', '.join(unknown)}")
         return sorted(set(names))
     if include_all:
         return sorted(specs)
     enabled = sorted(name for name, spec in specs.items() if spec.enabled)
     if not enabled:
-        raise config_mod.ConfigError("no enabled harnesses; use --harness NAME or --all")
+        raise ConfigError("no enabled harnesses; use --harness NAME or --all")
     return enabled
 
 
 def _validate_export_dest(dest: Path, sources: Sequence[Path]) -> None:
-    dest_resolved = dest.resolve(strict=False)
+    dest_resolved = config_mod.safe_resolve(dest)
     for source in sources:
         for managed in (source / "rules", source / "skills"):
-            managed_resolved = managed.resolve(strict=False)
+            managed_resolved = config_mod.safe_resolve(managed)
             try:
                 dest_resolved.relative_to(managed_resolved)
             except ValueError:
                 continue
-            raise config_mod.ConfigError(
+            raise ConfigError(
                 f"destination must not be inside a source rules/ or skills/ directory: {dest}"
             )
 
 
 def _cmd_build(args: argparse.Namespace, config_dir: Path) -> int:
     cwd = Path.cwd()
-    sources = _resolve_sources(args, config_dir, cwd)
-    config = compile_mod.load_config(
+    sources = resolve_sources(config_dir, cwd, args.source)
+    config = build_mod.load_config(
         sources,
         config_dir=config_dir,
         cwd=cwd,
@@ -447,32 +447,25 @@ def _cmd_build(args: argparse.Namespace, config_dir: Path) -> int:
         cli_include_tags=args.include_tags,
         cli_exclude_tags=args.exclude_tags,
     )
-    return compile_mod.run(config, check=args.check, dry_run=args.dry_run)
+    return build_mod.run(config, check=args.check, dry_run=args.dry_run)
 
 
 def _cmd_export(args: argparse.Namespace, config_dir: Path) -> int:
     cwd = Path.cwd()
-    source_paths = _resolve_sources(args, config_dir, cwd)
+    source_paths = resolve_sources(config_dir, cwd, args.source)
     specs = harness_mod.read_harnesses(config_dir)
     names = _select_harnesses(specs, args.harness, include_all=args.all)
 
     dest = export_mod.resolve_export_dir(args.dest, cwd=cwd)
     _validate_export_dest(dest, source_paths)
 
-    harnesses = tuple(
-        export_mod.ExportHarness(
-            name=name,
-            rule_style=specs[name].rule_style,
-            rule_file_name=specs[name].rule_file_name,
-            target_dir=specs[name].target_dir,
-        )
-        for name in names
-    )
+    harnesses = tuple(specs[name] for name in names)
     plan = export_mod.build_export_plan(
-        [compile_mod.Source(path) for path in source_paths],
+        source_paths,
         harnesses,
         include_skills=not args.no_skills,
-        tag_selector=compile_mod.make_tag_selector(args.include_tags, args.exclude_tags),
+        include_tags=args.include_tags,
+        exclude_tags=args.exclude_tags,
     )
     return export_mod.run_export(
         plan,
@@ -524,43 +517,58 @@ def main(argv: Sequence[str] | None = None) -> int:
         level=logging.DEBUG if getattr(args, "verbose", False) else logging.INFO,
         format="%(levelname)s %(message)s",
     )
-    config_dir = (args.config_dir or config_mod.default_config_dir()).expanduser()
-    config_dir = config_dir.resolve(strict=False)
+    config_dir = config_mod.safe_resolve(args.config_dir or config_mod.default_config_dir())
     try:
-        if args.command == "source":
-            if args.source_command == "add":
-                return _cmd_source_add(args, config_dir)
-            if args.source_command == "remove":
-                return _cmd_source_remove(args, config_dir)
-            if args.source_command == "list":
-                return _cmd_source_list(args, config_dir)
-            raise config_mod.ConfigError(f"unknown source command: {args.source_command}")
-        if args.command == "harness":
-            if args.harness_command == "list":
-                return _cmd_harness_list(args, config_dir)
-            if args.harness_command == "enable":
-                return _cmd_harness_enable(args, config_dir)
-            if args.harness_command == "disable":
-                return _cmd_harness_disable(args, config_dir)
-            if args.harness_command == "add":
-                return _cmd_harness_add(args, config_dir)
-            if args.harness_command == "remove":
-                return _cmd_harness_remove(args, config_dir)
-            raise config_mod.ConfigError(f"unknown harness command: {args.harness_command}")
-        if args.command == "build":
-            return _cmd_build(args, config_dir)
-        if args.command == "export":
-            return _cmd_export(args, config_dir)
-        if args.command == "completion":
-            if args.completion_command == "install":
-                return _cmd_completion_install(args, config_dir)
-            if args.completion_command == "uninstall":
-                return _cmd_completion_uninstall(args, config_dir)
-            return completion_mod.completion_status()
-        raise config_mod.ConfigError(f"unknown command: {args.command}")
-    except ValueError as exc:
+        return _dispatch(args, config_dir)
+    except DotagentsError as exc:
         logger.error("error: %s", exc)
         return 2
+
+
+def _dispatch(args: argparse.Namespace, config_dir: Path) -> int:
+    if args.command == "source":
+        return _dispatch_source(args, config_dir)
+    if args.command == "harness":
+        return _dispatch_harness(args, config_dir)
+    if args.command == "build":
+        return _cmd_build(args, config_dir)
+    if args.command == "export":
+        return _cmd_export(args, config_dir)
+    if args.command == "completion":
+        return _dispatch_completion(args, config_dir)
+    raise ConfigError(f"unknown command: {args.command}")
+
+
+def _dispatch_source(args: argparse.Namespace, config_dir: Path) -> int:
+    if args.source_command == "add":
+        return _cmd_source_add(args, config_dir)
+    if args.source_command == "remove":
+        return _cmd_source_remove(args, config_dir)
+    if args.source_command == "list":
+        return _cmd_source_list(args, config_dir)
+    raise ConfigError(f"unknown source command: {args.source_command}")
+
+
+def _dispatch_harness(args: argparse.Namespace, config_dir: Path) -> int:
+    if args.harness_command == "list":
+        return _cmd_harness_list(args, config_dir)
+    if args.harness_command == "enable":
+        return _cmd_harness_enable(args, config_dir)
+    if args.harness_command == "disable":
+        return _cmd_harness_disable(args, config_dir)
+    if args.harness_command == "add":
+        return _cmd_harness_add(args, config_dir)
+    if args.harness_command == "remove":
+        return _cmd_harness_remove(args, config_dir)
+    raise ConfigError(f"unknown harness command: {args.harness_command}")
+
+
+def _dispatch_completion(args: argparse.Namespace, config_dir: Path) -> int:
+    if args.completion_command == "install":
+        return _cmd_completion_install(args, config_dir)
+    if args.completion_command == "uninstall":
+        return _cmd_completion_uninstall(args, config_dir)
+    return completion_mod.completion_status()
 
 
 if __name__ == "__main__":

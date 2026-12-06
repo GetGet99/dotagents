@@ -22,7 +22,6 @@ and ``rule_file_name = "AGENTS.md"``.
 from __future__ import annotations
 
 import re
-import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -31,6 +30,7 @@ from typing import Literal, cast
 import tomli_w
 
 from dotagents import config as config_mod
+from dotagents.errors import ConfigError
 
 HARNESSES_FILENAME = "harnesses.toml"
 HARNESS_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -83,60 +83,48 @@ def harnesses_file(config_dir: Path) -> Path:
 
 def validate_name(name: str) -> None:
     if not HARNESS_NAME_RE.match(name):
-        raise config_mod.ConfigError(
-            f"invalid harness name {name!r}; use letters, digits, '-' or '_'"
-        )
+        raise ConfigError(f"invalid harness name {name!r}; use letters, digits, '-' or '_'")
 
 
 def validate_rule_file_name(name: str) -> None:
     if not name or name != name.strip():
-        raise config_mod.ConfigError("rule_file_name must be a non-empty file name")
+        raise ConfigError("rule_file_name must be a non-empty file name")
     if "/" in name or "\\" in name or name in {".", ".."}:
-        raise config_mod.ConfigError(f"rule_file_name must be a file name, not a path: {name!r}")
+        raise ConfigError(f"rule_file_name must be a file name, not a path: {name!r}")
 
 
 def _read_tables(config_dir: Path) -> dict[str, dict[str, object]]:
     path = harnesses_file(config_dir)
-    if not path.is_file():
-        return {}
-    try:
-        with path.open("rb") as fh:
-            data: object = tomllib.load(fh)
-    except tomllib.TOMLDecodeError as exc:
-        raise config_mod.ConfigError(f"invalid TOML in {path}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise config_mod.ConfigError(f"invalid TOML in {path}: top level must be a table")
+    data = config_mod.read_toml_table(path)
     tables: dict[str, dict[str, object]] = {}
     for name, raw in data.items():
         if not isinstance(raw, dict):
-            raise config_mod.ConfigError(f"{path}: [{name}] must be a table")
+            raise ConfigError(f"{path}: [{name}] must be a table")
         tables[str(name)] = {str(key): value for key, value in raw.items()}
     return tables
 
 
 def _read_enabled(raw: object, origin: str) -> bool:
     if not isinstance(raw, bool):
-        raise config_mod.ConfigError(f"{origin}: 'enabled' must be a boolean")
+        raise ConfigError(f"{origin}: 'enabled' must be a boolean")
     return raw
 
 
 def _read_target(raw: object, origin: str, config_dir: Path) -> Path:
     if not isinstance(raw, str) or not raw.strip():
-        raise config_mod.ConfigError(f"{origin}: 'target_dir' must be a non-empty path string")
+        raise ConfigError(f"{origin}: 'target_dir' must be a non-empty path string")
     return config_mod.resolve_path(raw, config_dir)
 
 
 def _read_style(raw: object, origin: str) -> RuleStyle:
     if not isinstance(raw, str) or raw not in _RULE_STYLES:
-        raise config_mod.ConfigError(
-            f"{origin}: 'rule_style' must be one of {sorted(_RULE_STYLES)}"
-        )
+        raise ConfigError(f"{origin}: 'rule_style' must be one of {sorted(_RULE_STYLES)}")
     return cast("RuleStyle", raw)
 
 
 def _read_rule_file_name(raw: object, origin: str) -> str:
     if not isinstance(raw, str):
-        raise config_mod.ConfigError(f"{origin}: 'rule_file_name' must be a string")
+        raise ConfigError(f"{origin}: 'rule_file_name' must be a string")
     validate_rule_file_name(raw)
     return raw
 
@@ -151,7 +139,7 @@ def _spec_from_table(
     origin = f"{HARNESSES_FILENAME}: [{name}]"
     unknown = set(raw) - _ALLOWED_KEYS
     if unknown:
-        raise config_mod.ConfigError(
+        raise ConfigError(
             f"{origin}: unknown key(s) {sorted(unknown)}; allowed: {sorted(_ALLOWED_KEYS)}"
         )
 
@@ -164,7 +152,7 @@ def _spec_from_table(
     elif base is not None and base.target_dir is not None:
         target_dir = config_mod.resolve_path(base.target_dir, config_dir)
     else:
-        raise config_mod.ConfigError(f"{origin}: custom harness requires 'target_dir'")
+        raise ConfigError(f"{origin}: custom harness requires 'target_dir'")
 
     rule_style = base.rule_style if base is not None else "single"
     if "rule_style" in raw:
@@ -200,7 +188,7 @@ def _spec_table(spec: HarnessSpec, config_dir: Path) -> dict[str, object]:
     builtin = BUILTIN_HARNESSES.get(spec.name)
     if builtin is None:
         if spec.target_dir is None:
-            raise config_mod.ConfigError(f"harness {spec.name!r} has no target_dir")
+            raise ConfigError(f"harness {spec.name!r} has no target_dir")
         return {
             "enabled": spec.enabled,
             "target_dir": str(spec.target_dir),
@@ -218,7 +206,7 @@ def _spec_table(spec: HarnessSpec, config_dir: Path) -> dict[str, object]:
     )
     if spec.target_dir != default_target:
         if spec.target_dir is None:
-            raise config_mod.ConfigError(f"harness {spec.name!r} has no target_dir")
+            raise ConfigError(f"harness {spec.name!r} has no target_dir")
         table["target_dir"] = str(spec.target_dir)
     if spec.rule_style != builtin.rule_style:
         table["rule_style"] = spec.rule_style
@@ -248,15 +236,13 @@ def write_harnesses(config_dir: Path, specs: Sequence[HarnessSpec]) -> None:
 def add_harness(config_dir: Path, spec: HarnessSpec) -> HarnessSpec:
     validate_name(spec.name)
     if spec.name in BUILTIN_HARNESSES:
-        raise config_mod.ConfigError(
-            f"{spec.name!r} is a built-in harness; use enable/disable instead"
-        )
+        raise ConfigError(f"{spec.name!r} is a built-in harness; use enable/disable instead")
     if spec.target_dir is None:
-        raise config_mod.ConfigError("custom harness requires a target directory")
+        raise ConfigError("custom harness requires a target directory")
     validate_rule_file_name(spec.rule_file_name)
     specs = read_harnesses(config_dir)
     if spec.name in specs:
-        raise config_mod.ConfigError(f"harness already declared: {spec.name}")
+        raise ConfigError(f"harness already declared: {spec.name}")
     specs[spec.name] = spec
     write_harnesses(config_dir, list(specs.values()))
     return spec
@@ -264,12 +250,10 @@ def add_harness(config_dir: Path, spec: HarnessSpec) -> HarnessSpec:
 
 def remove_harness(config_dir: Path, name: str) -> HarnessSpec:
     if name in BUILTIN_HARNESSES:
-        raise config_mod.ConfigError(
-            f"{name!r} is a built-in harness; disable it instead of removing it"
-        )
+        raise ConfigError(f"{name!r} is a built-in harness; disable it instead of removing it")
     specs = read_harnesses(config_dir)
     if name not in specs:
-        raise config_mod.ConfigError(f"harness not declared: {name}")
+        raise ConfigError(f"harness not declared: {name}")
     spec = specs.pop(name)
     write_harnesses(config_dir, list(specs.values()))
     return spec
@@ -278,7 +262,7 @@ def remove_harness(config_dir: Path, name: str) -> HarnessSpec:
 def set_enabled(config_dir: Path, name: str, enabled: bool) -> HarnessSpec:
     specs = read_harnesses(config_dir)
     if name not in specs:
-        raise config_mod.ConfigError(f"unknown harness: {name}")
+        raise ConfigError(f"unknown harness: {name}")
     updated = replace(specs[name], enabled=enabled)
     specs[name] = updated
     write_harnesses(config_dir, list(specs.values()))

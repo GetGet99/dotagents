@@ -156,6 +156,13 @@ a warning.
 Disabled harnesses are skipped, and their managed symlinks and generated files
 are pruned on the next `build` (regular files are never touched).
 
+For an enabled harness, dotagents owns the symlinks in `<target>/rules/` and
+`<target>/skills/`: unexpected symlinks there are pruned, while regular files
+and directories are left alone. `<output_dir>/skills/` is a managed cache for
+single-file skills; generated skill directories are pruned when their source
+disappears. A user directory is only treated as generated cache when it is empty
+or contains just `SKILL.md`, so keep extra files out of that cache.
+
 ## Export for another machine
 
 `build` installs symlinks for the current machine, so its output is not
@@ -227,9 +234,23 @@ built-in defaults < config.toml < DOTAGENTS_* env vars < CLI flags
 ## Development
 
 ```sh
+uv sync --group dev
+uv run pytest
+uv run ruff check src tests
+uv run mypy src tests
+python scripts/check_duplication.py
 ./compile.sh --check
 PYTHONPATH=src python -m dotagents.cli --help
-pytest
-ruff check src tests
-mypy src tests
 ```
+
+See [docs/architecture.md](docs/architecture.md) for the module map and the
+dependency rules checked by the test suite. [AGENTS.md](AGENTS.md) is the
+agent-facing brief with the same constraints and review order.
+
+### Changing this codebase
+
+Keep parsing in `content.py`, rendering in `render.py`, filesystem mutation in
+`sync.py`, and orchestration in `build.py` or `export.py`. Run the complete
+development command block above before submitting a change; in particular, the
+architecture test and duplication check are what keep the layering from
+regressing.

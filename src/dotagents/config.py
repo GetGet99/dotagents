@@ -3,7 +3,7 @@
 Settings live at ``${XDG_CONFIG_HOME:-~/.config}/dotagents/config.toml``.
 Registered content sources live next to it in ``sources``: one path per line,
 managed by the CLI. Source order is preserved for deterministic builds;
-duplicate rule/skill names across sources are rejected by the compiler.
+duplicate rule/skill names across sources are rejected by the build.
 """
 
 from __future__ import annotations
@@ -14,13 +14,31 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
+from dotagents.errors import ConfigError
+
 CONFIG_DIR_ENV = "DOTAGENTS_CONFIG_DIR"
 CONFIG_FILENAME = "config.toml"
 SOURCES_FILENAME = "sources"
 
-
-class ConfigError(ValueError):
-    """Raised for invalid configuration or source registration."""
+__all__ = [
+    "CONFIG_DIR_ENV",
+    "CONFIG_FILENAME",
+    "SOURCES_FILENAME",
+    "ConfigError",
+    "add_source",
+    "config_file",
+    "default_config_dir",
+    "pick_path",
+    "read_section",
+    "read_settings",
+    "read_sources",
+    "read_toml_table",
+    "remove_source",
+    "resolve_path",
+    "safe_resolve",
+    "sources_file",
+    "write_sources",
+]
 
 
 def default_config_dir() -> Path:
@@ -45,6 +63,14 @@ def resolve_path(value: str | Path, base: Path) -> Path:
     """Expand ``~`` and resolve relative paths against *base*."""
     path = Path(value).expanduser()
     return path if path.is_absolute() else base / path
+
+
+def safe_resolve(path: Path) -> Path:
+    """Return an absolute path without requiring the target to exist."""
+    try:
+        return path.expanduser().resolve(strict=False)
+    except OSError:
+        return path.expanduser().absolute()
 
 
 def read_section(settings: dict[str, object], name: str) -> dict[str, object]:
@@ -82,13 +108,8 @@ def pick_path(
     raise ConfigError(f"{setting} is required")
 
 
-def _canonical(path: Path) -> Path:
-    return path.expanduser().resolve(strict=False)
-
-
-def read_settings(config_dir: Path) -> dict[str, object]:
-    """Load ``config.toml``; a missing file yields an empty mapping."""
-    path = config_file(config_dir)
+def read_toml_table(path: Path) -> dict[str, object]:
+    """Load a TOML file; a missing file yields an empty mapping."""
     if not path.is_file():
         return {}
     try:
@@ -99,6 +120,11 @@ def read_settings(config_dir: Path) -> dict[str, object]:
     if not isinstance(data, dict):
         raise ConfigError(f"invalid TOML in {path}: top level must be a table")
     return cast("dict[str, object]", data)
+
+
+def read_settings(config_dir: Path) -> dict[str, object]:
+    """Load ``config.toml``; a missing file yields an empty mapping."""
+    return read_toml_table(config_file(config_dir))
 
 
 def read_sources(config_dir: Path) -> list[Path]:
@@ -113,7 +139,7 @@ def read_sources(config_dir: Path) -> list[Path]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        sources.append(_canonical(resolve_path(stripped, config_dir)))
+        sources.append(safe_resolve(resolve_path(stripped, config_dir)))
     return sources
 
 
@@ -125,7 +151,7 @@ def write_sources(config_dir: Path, sources: Sequence[Path]) -> None:
 
 def add_source(config_dir: Path, source: Path) -> Path:
     """Validate and append a source; returns the canonical path."""
-    resolved = _canonical(source)
+    resolved = safe_resolve(source)
     if not resolved.is_dir():
         raise ConfigError(f"source is not a directory: {resolved}")
     sources = read_sources(config_dir)
@@ -138,7 +164,7 @@ def add_source(config_dir: Path, source: Path) -> Path:
 
 def remove_source(config_dir: Path, source: Path) -> Path:
     """Remove a registered source; returns the canonical path."""
-    resolved = _canonical(source)
+    resolved = safe_resolve(source)
     sources = read_sources(config_dir)
     if resolved not in sources:
         raise ConfigError(f"source not registered: {resolved}")

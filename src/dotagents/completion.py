@@ -15,6 +15,8 @@ from collections.abc import Sequence
 from importlib import resources
 from pathlib import Path
 
+from dotagents.errors import CompletionError
+
 PROGRAM = "dotagents"
 COMPLETION_SHELLS: tuple[str, ...] = ("bash", "zsh")
 
@@ -33,7 +35,7 @@ def _script_text(shell: str) -> str:
 def render_completion(shell: str) -> str:
     """Return the completion script for *shell* (``bash``|``zsh``)."""
     if shell not in COMPLETION_SHELLS:
-        raise ValueError(f"unknown shell '{shell}' (expected bash|zsh)")
+        raise CompletionError(f"unknown shell '{shell}' (expected bash|zsh)")
     return _script_text(shell)
 
 
@@ -88,7 +90,7 @@ def _eval_line(shell: str) -> str:
 def rc_block(shell: str) -> str:
     """Expected managed rc block for *shell*."""
     if shell not in COMPLETION_SHELLS:
-        raise ValueError(f"unknown shell '{shell}' (expected bash|zsh)")
+        raise CompletionError(f"unknown shell '{shell}' (expected bash|zsh)")
     lines = [
         COMPLETION_BLOCK_BEGIN,
         "# Tab-completion for `dotagents`.",
@@ -111,17 +113,13 @@ def rc_file(shell: str) -> Path:
         return base / ".zshrc"
     if shell == "bash":
         return Path.home() / ".bashrc"
-    raise ValueError(f"unknown shell '{shell}' (expected bash|zsh)")
+    raise CompletionError(f"unknown shell '{shell}' (expected bash|zsh)")
 
 
 def detect_shell() -> str | None:
     """Basename of ``$SHELL`` when it is a supported shell, else None."""
     name = os.environ.get("SHELL", "").strip().rsplit("/", 1)[-1]
     return name if name in COMPLETION_SHELLS else None
-
-
-class CompletionError(RuntimeError):
-    """Raised when an rc file cannot be read or written."""
 
 
 def _read_rc(path: Path) -> str:
