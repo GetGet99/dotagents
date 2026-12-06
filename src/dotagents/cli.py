@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import logging
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
 from dotagents import compile as compile_mod
+from dotagents import completion as completion_mod
 from dotagents import config as config_mod
 from dotagents import export as export_mod
 from dotagents import harness as harness_mod
@@ -43,6 +45,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="override the config directory (default: XDG config/dotagents)",
+    )
+    parser.add_argument(
+        "--print-completion",
+        choices=["bash", "zsh"],
+        default=None,
+        help="Print shell completion script and exit.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -181,6 +189,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="allow a non-empty destination without an export manifest",
     )
     export.add_argument("-v", "--verbose", action="store_true")
+
+    completion = subparsers.add_parser("completion", help="Install or remove shell completion")
+    completion_sub = completion.add_subparsers(dest="completion_command", required=False)
+    completion_install = completion_sub.add_parser(
+        "install",
+        help="Append dotagents completion to your shell rc file",
+    )
+    completion_install.add_argument(
+        "--shell",
+        dest="shells",
+        action="append",
+        choices=["bash", "zsh"],
+        default=None,
+        help="Shell to configure (repeatable; default: current $SHELL).",
+    )
+    completion_install.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would change without writing.",
+    )
+    completion_uninstall = completion_sub.add_parser(
+        "uninstall", help="Remove the managed completion block again"
+    )
+    completion_uninstall.add_argument(
+        "--shell",
+        dest="shells",
+        action="append",
+        choices=["bash", "zsh"],
+        default=None,
+        help="Shell to clean (repeatable; default: current $SHELL).",
+    )
+    completion_sub.add_parser("status", help="Show completion install state per shell")
     return parser
 
 
@@ -443,7 +483,42 @@ def _cmd_export(args: argparse.Namespace, config_dir: Path) -> int:
     )
 
 
+def _resolve_shells(shells: Sequence[str] | None) -> list[str] | None:
+    """Deduplicated shells, or the current ``$SHELL``; None (+stderr) if unknown."""
+    if shells:
+        resolved: list[str] = []
+        for shell in shells:
+            if shell not in resolved:
+                resolved.append(shell)
+        return resolved
+    detected = completion_mod.detect_shell()
+    if detected is None:
+        print(
+            "error: cannot detect shell from $SHELL — pass --shell bash|zsh",
+            file=sys.stderr,
+        )
+        return None
+    return [detected]
+
+
+def _cmd_completion_install(args: argparse.Namespace, config_dir: Path) -> int:
+    resolved = _resolve_shells(args.shells)
+    if resolved is None:
+        return 2
+    return completion_mod.install_completion(resolved, dry_run=args.dry_run)
+
+
+def _cmd_completion_uninstall(args: argparse.Namespace, config_dir: Path) -> int:
+    resolved = _resolve_shells(args.shells)
+    if resolved is None:
+        return 2
+    return completion_mod.uninstall_completion(resolved)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    completed = completion_mod.handle_print_completion(argv)
+    if completed is not None:
+        return completed
     args = build_parser().parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if getattr(args, "verbose", False) else logging.INFO,
@@ -476,6 +551,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_build(args, config_dir)
         if args.command == "export":
             return _cmd_export(args, config_dir)
+        if args.command == "completion":
+            if args.completion_command == "install":
+                return _cmd_completion_install(args, config_dir)
+            if args.completion_command == "uninstall":
+                return _cmd_completion_uninstall(args, config_dir)
+            return completion_mod.completion_status()
         raise config_mod.ConfigError(f"unknown command: {args.command}")
     except ValueError as exc:
         logger.error("error: %s", exc)
