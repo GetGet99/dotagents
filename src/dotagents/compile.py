@@ -452,9 +452,7 @@ def scan_source_names(source: Source) -> tuple[list[str], list[str]]:
         else []
     )
     names = (
-        [d.name for d in iter_skill_dirs(source.skills_dir)]
-        if source.skills_dir.is_dir()
-        else []
+        [d.name for d in iter_skill_dirs(source.skills_dir)] if source.skills_dir.is_dir() else []
     )
     return slugs, names
 

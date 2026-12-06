@@ -308,9 +308,9 @@ def _import_block(harness: ExportHarness) -> list[str]:
         rules_src = _export_path(harness.name, "rules")
         rules_dst = _target_path("rules")
         lines += [
-            f'if [ -d {rules_src} ]; then',
-            f'  rm -rf {rules_dst}',
-            f'  cp -R -p {rules_src} {rules_dst}',
+            f"if [ -d {rules_src} ]; then",
+            f"  rm -rf {rules_dst}",
+            f"  cp -R -p {rules_src} {rules_dst}",
             "fi",
         ]
     else:
@@ -324,9 +324,9 @@ def _import_block(harness: ExportHarness) -> list[str]:
     skills_src = _export_path(harness.name, "skills")
     skills_dst = _target_path("skills")
     lines += [
-        f'if [ -d {skills_src} ]; then',
-        f'  rm -rf {skills_dst}',
-        f'  cp -R -p {skills_src} {skills_dst}',
+        f"if [ -d {skills_src} ]; then",
+        f"  rm -rf {skills_dst}",
+        f"  cp -R -p {skills_src} {skills_dst}",
         "fi",
         "",
     ]
@@ -471,9 +471,7 @@ def _check(plan: ExportPlan, dest: Path, old: Manifest | None) -> int:
                 continue
             actual_mode = stat.S_IMODE(target.stat().st_mode)
             if actual_mode != export_file.mode:
-                problems.append(
-                    f"changed mode: {rel} ({actual_mode:o} != {export_file.mode:o})"
-                )
+                problems.append(f"changed mode: {rel} ({actual_mode:o} != {export_file.mode:o})")
 
         if old is not None:
             for rel in sorted(old.files - set(plan.files)):
@@ -666,9 +664,7 @@ def _read_manifest(path: Path) -> Manifest | None:
     if not isinstance(data, dict):
         raise ValueError(f"invalid export manifest {path}: top level must be an object")
     if data.get("version") != MANIFEST_VERSION:
-        raise ValueError(
-            f"invalid export manifest {path}: version must be {MANIFEST_VERSION}"
-        )
+        raise ValueError(f"invalid export manifest {path}: version must be {MANIFEST_VERSION}")
     files_raw: object = data.get("files")
     dirs_raw: object = data.get("dirs")
     if not isinstance(files_raw, list) or not all(isinstance(item, str) for item in files_raw):

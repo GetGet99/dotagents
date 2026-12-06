@@ -15,9 +15,7 @@ def test_default_config_dir_xdg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert config.default_config_dir() == tmp_path / "xdg" / "dotagents"
 
 
-def test_default_config_dir_override(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_default_config_dir_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DOTAGENTS_CONFIG_DIR", str(tmp_path / "custom"))
     assert config.default_config_dir() == tmp_path / "custom"
 
